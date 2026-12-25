@@ -26,7 +26,19 @@ pub fn split_dialogue(text: &str, name_line: bool) -> Option<(String, String)> {
         {
             return None;
         }
-        let line = lines[1..].join(" ");
+        let raw = lines[1..].join(" ");
+        // This named-line layout is the game's dialogue box. Its separate
+        // right-hand promotional panel must not be sent to a voice model.
+        let lower = raw.to_lowercase();
+        let marker = [
+            "если вам нравится эта игра",
+            "добавляйте в список желаемого",
+            "присоединяйтесь к discord",
+        ]
+        .iter()
+        .filter_map(|m| lower.find(m))
+        .min();
+        let line = marker.map(|i| raw[..i].trim().to_string()).unwrap_or(raw);
         if line.chars().filter(|c| c.is_alphabetic()).count() < 3 {
             return None;
         }
@@ -47,6 +59,78 @@ pub fn split_dialogue(text: &str, name_line: bool) -> Option<(String, String)> {
     } else {
         Some((String::new(), text))
     }
+}
+/// Preserve text and punctuation, splitting at sentence boundaries and
+/// at word boundaries for unusually long sentences. Short first chunks
+/// get to the audio output without waiting for a whole dialogue paragraph.
+pub fn speech_chunks(text: &str, limit: usize) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let chars =
+            current.chars().count() + usize::from(!current.is_empty()) + word.chars().count();
+        if chars > limit && !current.is_empty() {
+            result.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+        if current.ends_with(['.', '!', '?', '…', ';']) && current.chars().count() >= 8 {
+            result.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        result.push(current)
+    }
+    result
+}
+/// Treat small OCR variations as the same visible dialogue, but don't
+/// merge short, genuinely distinct phrases.
+pub fn same_dialogue(a: &str, b: &str) -> bool {
+    if a == b {
+        return !a.is_empty();
+    }
+    let Some((an, at)) = a.split_once(':') else {
+        return false;
+    };
+    let Some((bn, bt)) = b.split_once(':') else {
+        return false;
+    };
+    if an != bn {
+        return false;
+    }
+    let normalize_body = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<Vec<_>>()
+    };
+    let x = normalize_body(at);
+    let y = normalize_body(bt);
+    if x == y {
+        return !x.is_empty();
+    }
+    let n = x.len().max(y.len());
+    if n < 20 || n > 1200 {
+        return false;
+    }
+    let limit = (n / 25).max(1);
+    if x.len().abs_diff(y.len()) > limit {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=y.len()).collect();
+    for (i, c) in x.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, d) in y.iter().enumerate() {
+            let tmp = row[j + 1];
+            row[j + 1] = (row[j + 1] + 1)
+                .min(row[j] + 1)
+                .min(prev + usize::from(c != d));
+            prev = tmp;
+        }
+    }
+    row[y.len()] <= limit
 }
 #[derive(Default)]
 pub struct Gate {
@@ -70,13 +154,13 @@ impl Gate {
         };
         self.blank = None;
         let key = normalize(&format!("{name}: {line}"));
-        if key == self.candidate {
+        if same_dialogue(&key, &self.candidate) {
             self.count = self.count.saturating_add(1)
         } else {
             self.candidate = key.clone();
             self.count = 1
         }
-        if self.count >= 2 && key != self.last {
+        if self.count >= 2 && !same_dialogue(&key, &self.last) {
             self.last = key;
             Some((name, line))
         } else {
@@ -93,6 +177,30 @@ mod tests {
             split_dialogue("Комиссар\nПривет, командир!\nКак дела?", true),
             Some(("Комиссар".into(), "Привет, командир! Как дела?".into()))
         );
+    }
+    #[test]
+    fn fuzzy_ocr() {
+        assert!(same_dialogue(
+            "комиссар: прекрасный товарищ командир",
+            "комиссар: прекрасный товарищ комайдир"
+        ));
+        assert!(!same_dialogue("комиссар: идти", "комиссар: уйти"));
+    }
+    #[test]
+    fn mta_promos_excluded() {
+        let (_, t) = split_dialogue(
+            "Комиссар\nС возвращением. Если вам нравится эта игра присоединяйтесь к Discord",
+            true,
+        )
+        .unwrap();
+        assert_eq!(t, "С возвращением.");
+    }
+    #[test]
+    fn chunk_preserves_text() {
+        let t = "С возвращением, товарищ командир. Ученики ждут вас.";
+        let c = speech_chunks(t, 80);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.join(" "), t);
     }
     #[test]
     fn no_interface() {

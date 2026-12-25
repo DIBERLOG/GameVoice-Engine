@@ -1,5 +1,6 @@
 use crate::{
-    dialog::Gate,
+    audio::Playback,
+    dialog::{self, Gate},
     platform::{self, Frame, Ocr},
     tts::{voice_id, Tts},
 };
@@ -20,6 +21,7 @@ pub struct Settings {
     pub voice: String,
     pub voice_map: BTreeMap<String, String>,
     pub name_line: bool,
+    pub output_device: String,
 }
 pub enum Event {
     Status(String),
@@ -37,24 +39,53 @@ struct Job {
     at: Instant,
     key: String,
 }
+
+#[derive(Default)]
+struct Scene {
+    active: bool,
+    key: String,
+    // A changed line is accepted only after the stable-text gate.
+    observed: String,
+}
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Decision {
+    Play,
+    Wait,
+    Skip,
+}
+fn decision(scene: &Scene, key: &str) -> Decision {
+    if !scene.active {
+        return Decision::Wait;
+    }
+    if scene.key.is_empty() {
+        return Decision::Wait;
+    }
+    if !dialog::same_dialogue(&scene.key, key) {
+        return Decision::Skip;
+    }
+    if !dialog::same_dialogue(&scene.observed, key) {
+        return Decision::Wait;
+    }
+    Decision::Play
+}
+
 pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
         let pending = Arc::new(Mutex::new(None::<Job>));
-        let current = Arc::new(Mutex::new(String::new()));
-        let playing = Arc::new(AtomicBool::new(false));
+        let scene = Arc::new(Mutex::new(Scene::default()));
         let speech = {
             let tx = tx.clone();
             let stop = stop.clone();
             let pending = pending.clone();
-            let current = current.clone();
+            let scene = scene.clone();
             let settings = settings.clone();
-            let playing = playing.clone();
             thread::spawn(move || {
                 let mut tts = None::<Tts>;
                 let tmp = match tempfile::tempdir() {
                     Ok(x) => x,
                     Err(e) => {
                         let _ = tx.send(Event::Log(e.to_string()));
+                        stop.store(true, Ordering::Release);
                         return;
                     }
                 };
@@ -62,7 +93,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                 while !stop.load(Ordering::Acquire) {
                     let job = pending.lock().unwrap().take();
                     let Some(job) = job else {
-                        thread::sleep(Duration::from_millis(75));
+                        thread::sleep(Duration::from_millis(60));
                         continue;
                     };
                     if tts.is_none() {
@@ -73,7 +104,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                                     "Готово · {}",
                                     ready
                                         .get("gpu")
-                                        .and_then(|g| g.as_str())
+                                        .and_then(|v| v.as_str())
                                         .unwrap_or("Qwen local")
                                 )));
                                 tts = Some(worker);
@@ -94,64 +125,181 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         .voice_map
                         .get(&job.name.to_lowercase())
                         .unwrap_or(&settings.voice);
-                    let _ = tx.send(Event::Tts(format!("Синтез · {voice}")));
-                    i += 1;
-                    let path = tmp.path().join(format!("line-{i}.wav"));
-                    match tts
-                        .as_mut()
-                        .unwrap()
-                        .synthesize(&job.text, voice_id(voice), &path, &stop)
-                    {
-                        Ok(res) => {
-                            if stop.load(Ordering::Acquire) {
+                    let chunks = dialog::speech_chunks(&job.text, 80);
+                    let total = chunks.len();
+                    'parts: for (part, chunk) in chunks.into_iter().enumerate() {
+                        if stop.load(Ordering::Acquire)
+                            || decision(&scene.lock().unwrap(), &job.key) == Decision::Skip
+                        {
+                            break 'parts;
+                        }
+                        let part_at = Instant::now();
+                        let _ = tx.send(Event::Tts(format!(
+                            "Генерация {}/{} · {voice}",
+                            part + 1,
+                            total
+                        )));
+                        i += 1;
+                        let path = tmp.path().join(format!("line-{i}.wav"));
+                        match tts.as_mut().unwrap().synthesize(
+                            &chunk,
+                            voice_id(voice),
+                            &path,
+                            &stop,
+                        ) {
+                            Ok(res) => {
+                                if stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let _ = tx
+                                    .send(Event::Tts("WAV готов · проверка игрового окна…".into()));
+                                let until = Instant::now() + Duration::from_secs(45);
+                                let mut waiting = false;
+                                let ready = loop {
+                                    if stop.load(Ordering::Acquire) || Instant::now() >= until {
+                                        break false;
+                                    }
+                                    let state =
+                                        if platform::foreground_game(&settings.exe).is_none() {
+                                            Decision::Wait
+                                        } else {
+                                            decision(&scene.lock().unwrap(), &job.key)
+                                        };
+                                    match state {
+                                        Decision::Play => break true,
+                                        Decision::Skip => {
+                                            let _ = tx.send(Event::Log(
+                                            "Диалог изменился — предыдущая реплика не проиграна."
+                                                .into(),
+                                        ));
+                                            break false;
+                                        }
+                                        Decision::Wait => {
+                                            if !waiting {
+                                                let _ = tx.send(Event::Tts(
+                                                    "Звук готов — вернись к игровому диалогу"
+                                                        .into(),
+                                                ));
+                                                waiting = true
+                                            }
+                                        }
+                                    }
+                                    thread::sleep(Duration::from_millis(100));
+                                };
+                                if !ready {
+                                    let _ = std::fs::remove_file(&path);
+                                    break 'parts;
+                                }
+                                // Play directly to the chosen endpoint; don't silently use a virtual cable.
+                                let playback = match Playback::file(&settings.output_device, &path)
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        let _ =
+                                            tx.send(Event::Log(format!("Ошибка аудиовыхода: {e}")));
+                                        let _ = tx.send(Event::Tts(
+                                            "Не удалось открыть выбранное устройство".into(),
+                                        ));
+                                        let _ = std::fs::remove_file(&path);
+                                        break 'parts;
+                                    }
+                                };
+                                let latency = if part == 0 { job.at } else { part_at }
+                                    .elapsed()
+                                    .as_secs_f32()
+                                    * 1000.0;
+                                let _ = tx.send(Event::Tts(format!(
+                                    "Воспроизвожу → {}",
+                                    playback.device
+                                )));
+                                let mut paused = false;
+                                let mut completed = false;
+                                let deadline = Instant::now() + Duration::from_secs(90);
+                                loop {
+                                    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                                        playback.stop();
+                                        break;
+                                    }
+                                    if playback.finished() {
+                                        completed = true;
+                                        break;
+                                    }
+                                    let state =
+                                        if platform::foreground_game(&settings.exe).is_none() {
+                                            Decision::Wait
+                                        } else {
+                                            decision(&scene.lock().unwrap(), &job.key)
+                                        };
+                                    match state {
+                                        Decision::Skip => {
+                                            playback.stop();
+                                            break;
+                                        }
+                                        Decision::Wait => {
+                                            if !paused {
+                                                playback.pause();
+                                                paused = true;
+                                                let _ = tx.send(Event::Tts(
+                                                    "Пауза · вернись в игру".into(),
+                                                ));
+                                            }
+                                        }
+                                        Decision::Play => {
+                                            if paused {
+                                                playback.resume();
+                                                paused = false;
+                                                let _ = tx.send(Event::Tts(format!(
+                                                    "Воспроизвожу → {}",
+                                                    playback.device
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    thread::sleep(Duration::from_millis(80));
+                                }
+                                if completed {
+                                    let _ = tx.send(Event::Spoken(
+                                        latency,
+                                        format!(
+                                            "{} · {}",
+                                            if job.name.is_empty() {
+                                                "Диалог"
+                                            } else {
+                                                &job.name
+                                            },
+                                            chunk
+                                        ),
+                                    ));
+                                    let _ = tx.send(Event::Tts(format!(
+                                        "Воспроизведение завершено · {} мс{}",
+                                        res.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                                        if res.get("cache").and_then(|x| x.as_bool()) == Some(true)
+                                        {
+                                            " · кэш"
+                                        } else {
+                                            ""
+                                        }
+                                    )));
+                                } else if !stop.load(Ordering::Acquire) {
+                                    let _=tx.send(Event::Log("Воспроизведение прервано: диалог сменился или окно было недоступно.".into()));
+                                }
+                                drop(playback);
+                                let _ = std::fs::remove_file(&path);
+                                if !completed {
+                                    break 'parts;
+                                }
+                            }
+                            Err(e) => {
+                                if !stop.load(Ordering::Acquire) {
+                                    let _ = tx.send(Event::Log(format!("Qwen: {e}")));
+                                    let _ = tx.send(Event::Tts(format!("Ошибка синтеза: {e}")));
+                                }
+                                stop.store(true, Ordering::Release);
                                 break;
                             }
-                            if platform::foreground_game(&settings.exe).is_none()
-                                || *current.lock().unwrap() != job.key
-                            {
-                                let _ = tx.send(Event::Log(
-                                    "Реплика изменилась: устаревший звук пропущен.".into(),
-                                ));
-                                continue;
-                            }
-                            if let Err(e) = platform::play(&path) {
-                                let _ = tx.send(Event::Log(e));
-                                continue;
-                            }
-                            playing.store(true, Ordering::Release);
-                            let metric = job.at.elapsed().as_secs_f32() * 1000.;
-                            let _ = tx.send(Event::Spoken(
-                                metric,
-                                format!(
-                                    "{} · {}",
-                                    if job.name.is_empty() {
-                                        "Диалог"
-                                    } else {
-                                        &job.name
-                                    },
-                                    job.text
-                                ),
-                            ));
-                            let _ = tx.send(Event::Tts(format!(
-                                "Озвучено · {} мс{}",
-                                res.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
-                                if res.get("cache").and_then(|x| x.as_bool()) == Some(true) {
-                                    " · кэш"
-                                } else {
-                                    ""
-                                }
-                            )));
-                        }
-                        Err(e) => {
-                            if !stop.load(Ordering::Acquire) {
-                                let _ = tx.send(Event::Log(format!("Qwen: {e}")));
-                            }
-                            stop.store(true, Ordering::Release);
-                            break;
                         }
                     }
                 }
-                platform::stop_sound();
                 drop(tts);
             })
         };
@@ -171,18 +319,15 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
         let mut waiting = false;
         while !stop.load(Ordering::Acquire) {
             if platform::foreground_game(&settings.exe).is_none() {
-                if playing.swap(false, Ordering::AcqRel) {
-                    platform::stop_sound()
-                }
                 if !waiting {
                     let _ = tx.send(Event::Status(format!("Ожидаю окно {}", settings.exe)));
                     waiting = true;
-                    *current.lock().unwrap() = String::new();
-                    *pending.lock().unwrap() = None;
-                    gate = Gate::default();
+                    let mut state = scene.lock().unwrap();
+                    state.active = false;
+                    state.observed.clear();
                     last_bytes.clear();
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(160));
                 continue;
             }
             if waiting {
@@ -206,18 +351,21 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         }
                     }
                     let _ = tx.send(Event::Ocr(t.elapsed().as_secs_f32() * 1000.));
-                    if let Some((name, line)) =
-                        crate::dialog::split_dialogue(&last_text, settings.name_line)
+                    let now = Instant::now();
+                    let observed = dialog::split_dialogue(&last_text, settings.name_line)
+                        .map(|(name, line)| dialog::normalize(&format!("{name}: {line}")))
+                        .unwrap_or_default();
+                    let accepted = gate.feed(&last_text, settings.name_line, now);
                     {
-                        *current.lock().unwrap() =
-                            crate::dialog::normalize(&format!("{name}: {line}"));
-                    } else {
-                        current.lock().unwrap().clear()
+                        let mut state = scene.lock().unwrap();
+                        state.active = true;
+                        state.observed = observed;
+                        if let Some((name, text)) = accepted.as_ref() {
+                            state.key = dialog::normalize(&format!("{name}: {text}"));
+                        }
                     }
-                    if let Some((name, text)) =
-                        gate.feed(&last_text, settings.name_line, Instant::now())
-                    {
-                        let key = crate::dialog::normalize(&format!("{name}: {text}"));
+                    if let Some((name, text)) = accepted {
+                        let key = dialog::normalize(&format!("{name}: {text}"));
                         let _ = tx.send(Event::Detected(name.clone(), text.clone()));
                         *pending.lock().unwrap() = Some(Job {
                             name,
@@ -228,6 +376,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                     }
                 }
                 Err(e) => {
+                    scene.lock().unwrap().active = false;
                     let _ = tx.send(Event::Status(e));
                 }
             }
@@ -239,7 +388,6 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
             }
         }
         stop.store(true, Ordering::Release);
-        platform::stop_sound();
         let _ = speech.join();
         let _ = tx.send(Event::Done);
     });
@@ -263,4 +411,29 @@ pub fn preview(exe: String, region: [f32; 4], tx: mpsc::Sender<Event>) {
             }
         }
     });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waits_for_game_not_drops() {
+        let key = "комиссар: привет товарищ командир";
+        let mut s = Scene {
+            key: key.into(),
+            observed: key.into(),
+            active: false,
+        };
+        assert_eq!(decision(&s, key), Decision::Wait);
+        s.active = true;
+        assert_eq!(decision(&s, key), Decision::Play);
+    }
+    #[test]
+    fn stops_if_new_dialogue() {
+        let s = Scene {
+            active: true,
+            key: "имя: второй новый текст".into(),
+            observed: "имя: второй новый текст".into(),
+        };
+        assert_eq!(decision(&s, "имя: старый текст"), Decision::Skip);
+    }
 }

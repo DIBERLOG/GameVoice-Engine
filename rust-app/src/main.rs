@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod audio;
 mod dialog;
 mod engine;
 mod platform;
@@ -26,7 +27,7 @@ const LINE: C = C::from_rgb(36, 56, 74);
 const ACC: C = C::from_rgb(51, 221, 195);
 const TEXT: C = C::from_rgb(232, 241, 248);
 const MUTED: C = C::from_rgb(139, 159, 180);
-const MTA: [f32; 4] = [0.27, 0.765, 0.69, 0.20];
+const MTA: [f32; 4] = [0.27, 0.765, 0.60, 0.225];
 const DEFAULT: [f32; 4] = [0.1, 0.68, 0.8, 0.27];
 
 fn root() -> PathBuf {
@@ -90,6 +91,10 @@ fn settings(v: &Value) -> Settings {
         voice,
         voice_map,
         name_line: mta,
+        output_device: v["output_device"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(audio::preferred),
     }
 }
 fn save(root: &Path, game: &str, s: &Settings) -> std::io::Result<()> {
@@ -100,6 +105,7 @@ fn save(root: &Path, game: &str, s: &Settings) -> std::io::Result<()> {
     v["voice"] = json!(s.voice);
     v["voice_map"] = json!(s.voice_map);
     v["lang"] = json!("ru");
+    v["output_device"] = json!(s.output_device);
     if !v["game_profiles"].is_object() {
         v["game_profiles"] = json!({})
     }
@@ -160,9 +166,12 @@ struct App {
     preview_text: String,
     started: Instant,
     last_watch: Instant,
+    audio_devices: Vec<String>,
+    system_output: String,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BG;
@@ -173,9 +182,28 @@ impl App {
         style.visuals.widgets.active.bg_fill = C::from_rgb(20, 115, 113);
         style.visuals.selection.bg_fill = C::from_rgb(20, 106, 100);
         style.visuals.override_text_color = Some(TEXT);
+        style.visuals.extreme_bg_color = BG;
+        style.visuals.faint_bg_color = C::from_rgb(15, 24, 36);
+        style.visuals.code_bg_color = BG;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
+        for widget in [
+            &mut style.visuals.widgets.noninteractive,
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.open,
+        ] {
+            widget.weak_bg_fill = widget.bg_fill;
+            widget.fg_stroke = Stroke::new(1.0_f32, TEXT);
+            widget.bg_stroke = Stroke::new(1.0_f32, LINE);
+        }
+        style.visuals.widgets.open.bg_fill = CARD;
+        style.visuals.widgets.open.weak_bg_fill = CARD;
         style.spacing.item_spacing = egui::vec2(10., 10.);
         style.spacing.button_padding = egui::vec2(12., 8.);
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.set_style_of(egui::Theme::Dark, style.clone());
+        cc.egui_ctx.set_style_of(egui::Theme::Light, style);
         let root = root();
         let data = load(&root);
         let settings = settings(&data);
@@ -212,6 +240,8 @@ impl App {
             preview_text: String::new(),
             started: Instant::now(),
             last_watch: Instant::now(),
+            audio_devices: audio::devices(),
+            system_output: audio::default_device(),
         }
     }
     fn persist(&mut self) {
@@ -273,7 +303,6 @@ impl App {
     }
     fn halt(&mut self) {
         self.stop.store(true, Ordering::Release);
-        platform::stop_sound();
         self.status = "Останавливаю…".into();
     }
     fn test_voice(&mut self) {
@@ -286,6 +315,7 @@ impl App {
         let root = self.root.clone();
         let stop = self.stop.clone();
         let voice = self.settings.voice.clone();
+        let output = self.settings.output_device.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let _ = tx.send(Event::Tts("Загрузка модели Qwen…".into()));
@@ -306,24 +336,63 @@ impl App {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                platform::play(&path)?;
-                let _ = tx.send(Event::Spoken(
-                    t.elapsed().as_secs_f32() * 1000.,
-                    "Тест голоса".into(),
-                ));
-                // Keep the temporary WAV alive during playback.
-                for _ in 0..40 {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                let playback = audio::Playback::file(&output, &path)?;
+                let _ = tx.send(Event::Tts(format!("Воспроизвожу → {}", playback.device)));
+                let latency = t.elapsed().as_secs_f32() * 1000.0;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !playback.finished()
+                    && !stop.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(80));
                 }
-                platform::stop_sound();
+                if playback.finished() {
+                    let _ = tx.send(Event::Spoken(latency, "Тест голоса завершён".into()));
+                } else {
+                    playback.stop();
+                }
                 Ok(())
             })();
             if let Err(e) = result {
                 if !stop.load(Ordering::Acquire) {
                     let _ = tx.send(Event::Log(e));
+                }
+            }
+            let _ = tx.send(Event::Done);
+        });
+    }
+    fn test_output(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        let tx = self.tx.clone();
+        let output = self.settings.output_device.clone();
+        std::thread::spawn(move || {
+            match audio::Playback::tone(&output) {
+                Ok(p) => {
+                    let _ = tx.send(Event::Status(format!("Тестовый сигнал → {}", p.device)));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !p.finished()
+                        && !stop.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if p.finished() {
+                        let _ = tx.send(Event::Log(format!(
+                            "Тестовый сигнал завершён: {}",
+                            p.device
+                        )));
+                    } else {
+                        p.stop();
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Log(format!("Ошибка вывода: {e}")));
+                    let _ = tx.send(Event::Tts(format!("Ошибка аудио: {e}")));
                 }
             }
             let _ = tx.send(Event::Done);
@@ -663,6 +732,47 @@ impl App {
     fn right(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             section(ui, "03", "Панель управления");
+            ui.label(RichText::new("Аудиовыход").strong());
+            let mut changed = false;
+            ui.add_enabled_ui(!self.busy, |ui| {
+                egui::ComboBox::from_id_salt("audio_output")
+                    .selected_text(&self.settings.output_device)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for device in &self.audio_devices {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.settings.output_device,
+                                    device.clone(),
+                                    device,
+                                )
+                                .changed();
+                        }
+                    });
+            });
+            if changed {
+                self.persist();
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Проверить звук"))
+                    .clicked()
+                {
+                    self.test_output();
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Обновить устройства"))
+                    .clicked()
+                {
+                    self.audio_devices = audio::devices();
+                    self.system_output = audio::default_device();
+                }
+            });
+            ui.label(
+                RichText::new(format!("По умолчанию Windows: {}", self.system_output))
+                    .color(MUTED)
+                    .size(11.),
+            );
             ui.label(RichText::new(&self.status).strong().size(17.));
             ui.label(RichText::new(&self.phase).color(ACC));
             ui.horizontal(|ui| {
@@ -702,7 +812,7 @@ impl App {
                         "—".into()
                     },
                 );
-                metric(&mut cs[2], "РЕПЛИКИ", self.spoken.to_string());
+                metric(&mut cs[2], "ФРАГМЕНТЫ", self.spoken.to_string());
             });
         });
         card(ui, |ui| {
@@ -806,11 +916,31 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        platform::stop_sound();
     }
 }
 fn cli(root: &Path) -> Result<bool, String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|x| x == "--audio-devices") {
+        println!(
+            "{}",
+            json!({"default":audio::default_device(),"preferred":audio::preferred(),"devices":audio::devices()})
+        );
+        return Ok(true);
+    }
+    if args.iter().any(|x| x == "--audio-test") {
+        let name = audio::preferred();
+        let playback = audio::Playback::tone(&name)?;
+        println!("OUTPUT {}", playback.device);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !playback.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !playback.finished() {
+            return Err("Audio stream did not complete".into());
+        }
+        println!("TEST TONE COMPLETE");
+        return Ok(true);
+    }
     if args.iter().any(|x| x == "--ocr-live") {
         let s = settings(&load(root));
         let t = Instant::now();

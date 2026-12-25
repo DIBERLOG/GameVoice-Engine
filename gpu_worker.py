@@ -53,7 +53,7 @@ def main():
             t=time.monotonic()
             with contextlib.redirect_stdout(sys.stderr),torch.inference_mode():
                 # Bounded codec frame count. Longer lines need more frames.
-                limit=max(60,min(320,len(text)*2+45))
+                limit=max(48,min(160,int(len(text)*1.15)+35)) if len(text)<=100 else max(60,min(320,len(text)*2+45))
                 audio,sr=model.generate_custom_voice(text=text,speaker=voice,
                     language="Russian",instruct="Speak naturally and clearly in Russian.",
                     max_new_tokens=limit)

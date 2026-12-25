@@ -296,22 +296,3 @@ impl Drop for Ocr {
         }
     }
 }
-
-#[link(name = "winmm")]
-extern "system" {
-    fn PlaySoundW(psz: *const u16, hmod: *mut std::ffi::c_void, flags: u32) -> i32;
-}
-pub fn stop_sound() {
-    unsafe {
-        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
-    }
-}
-pub fn play(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    let str: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    if unsafe { PlaySoundW(str.as_ptr(), std::ptr::null_mut(), 0x20000 | 1 | 2) } == 0 {
-        Err("Не удалось воспроизвести WAV".into())
-    } else {
-        Ok(())
-    }
-}
