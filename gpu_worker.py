@@ -52,6 +52,8 @@ def main():
             if not text or len(text)>600 or voice not in voices: raise ValueError("Invalid text or voice")
             t=time.monotonic()
             with contextlib.redirect_stdout(sys.stderr),torch.inference_mode():
+                # Reuse a repeatable sampling seed per preset to reduce variation.
+                torch.manual_seed(42 + sum(voice.encode('utf-8')))
                 # Bounded codec frame count. Longer lines need more frames.
                 limit=max(48,min(160,int(len(text)*1.15)+35)) if len(text)<=100 else max(60,min(320,len(text)*2+45))
                 audio,sr=model.generate_custom_voice(text=text,speaker=voice,

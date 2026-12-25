@@ -27,7 +27,8 @@ pub enum Event {
     Status(String),
     Tts(String),
     Ocr(f32),
-    Detected(String, String),
+    Assigned(String, String),
+    Detected(String, String, String),
     Spoken(f32, String),
     Log(String),
     Preview(Frame, String),
@@ -35,6 +36,7 @@ pub enum Event {
 }
 struct Job {
     name: String,
+    voice: String,
     text: String,
     at: Instant,
     key: String,
@@ -69,6 +71,33 @@ fn decision(scene: &Scene, key: &str) -> Decision {
     Decision::Play
 }
 
+// Reserve each unused preset for a distinct, recognized character first.
+fn resolve_voice(
+    map: &mut BTreeMap<String, String>,
+    name: &str,
+    fallback: &str,
+    previous: &str,
+) -> (String, bool) {
+    let name = dialog::normalize(name);
+    if name.is_empty() {
+        return (fallback.into(), false);
+    }
+    if let Some(voice) = map.get(&name) {
+        if crate::tts::VOICES.iter().any(|(label, _)| *label == voice) {
+            return (voice.clone(), false);
+        }
+    }
+    let count = |label: &str| map.values().filter(|v| v.as_str() == label).count();
+    let chosen = crate::tts::VOICES
+        .iter()
+        .min_by_key(|(label, _)| (count(label), *label == previous))
+        .unwrap()
+        .0
+        .to_string();
+    map.insert(name, chosen.clone());
+    (chosen, true)
+}
+
 pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
         let pending = Arc::new(Mutex::new(None::<Job>));
@@ -80,7 +109,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
             let scene = scene.clone();
             let settings = settings.clone();
             thread::spawn(move || {
-                let mut tts = None::<Tts>;
+                let mut tts = Tts::new(&root);
                 let tmp = match tempfile::tempdir() {
                     Ok(x) => x,
                     Err(e) => {
@@ -96,35 +125,11 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         thread::sleep(Duration::from_millis(60));
                         continue;
                     };
-                    if tts.is_none() {
-                        let _ = tx.send(Event::Tts("Загрузка модели Qwen…".into()));
-                        match Tts::spawn(&root, &stop) {
-                            Ok((worker, ready)) => {
-                                let _ = tx.send(Event::Tts(format!(
-                                    "Готово · {}",
-                                    ready
-                                        .get("gpu")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Qwen local")
-                                )));
-                                tts = Some(worker);
-                            }
-                            Err(e) => {
-                                if !stop.load(Ordering::Acquire) {
-                                    let _ = tx.send(Event::Log(format!("TTS: {e}")));
-                                }
-                                stop.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                    }
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let voice = settings
-                        .voice_map
-                        .get(&job.name.to_lowercase())
-                        .unwrap_or(&settings.voice);
+                    // Capture the assigned voice once, for every chunk of this job.
+                    let voice = &job.voice;
                     let chunks = dialog::speech_chunks(&job.text, 80);
                     let total = chunks.len();
                     'parts: for (part, chunk) in chunks.into_iter().enumerate() {
@@ -135,18 +140,13 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         }
                         let part_at = Instant::now();
                         let _ = tx.send(Event::Tts(format!(
-                            "Генерация {}/{} · {voice}",
+                            "Кэш / генерация {}/{} · {voice}",
                             part + 1,
                             total
                         )));
                         i += 1;
                         let path = tmp.path().join(format!("line-{i}.wav"));
-                        match tts.as_mut().unwrap().synthesize(
-                            &chunk,
-                            voice_id(voice),
-                            &path,
-                            &stop,
-                        ) {
+                        match tts.synthesize(&chunk, voice_id(voice), &path, &stop) {
                             Ok(res) => {
                                 if stop.load(Ordering::Acquire) {
                                     break;
@@ -261,12 +261,13 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                                     let _ = tx.send(Event::Spoken(
                                         latency,
                                         format!(
-                                            "{} · {}",
+                                            "{} · {} · {}",
                                             if job.name.is_empty() {
                                                 "Диалог"
                                             } else {
                                                 &job.name
                                             },
+                                            voice,
                                             chunk
                                         ),
                                     ));
@@ -275,7 +276,13 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                                         res.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
                                         if res.get("cache").and_then(|x| x.as_bool()) == Some(true)
                                         {
-                                            " · кэш"
+                                            if res.get("cache_source").and_then(|x| x.as_str())
+                                                == Some("disk")
+                                            {
+                                                " · кэш диска"
+                                            } else {
+                                                " · кэш RAM"
+                                            }
                                         } else {
                                             ""
                                         }
@@ -314,6 +321,8 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
             }
         };
         let mut gate = Gate::default();
+        let mut voice_map = settings.voice_map.clone();
+        let mut previous_voice = String::new();
         let mut last_bytes = Vec::<u8>::new();
         let mut last_text = String::new();
         let mut waiting = false;
@@ -366,9 +375,17 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                     }
                     if let Some((name, text)) = accepted {
                         let key = dialog::normalize(&format!("{name}: {text}"));
-                        let _ = tx.send(Event::Detected(name.clone(), text.clone()));
+                        let (voice, assigned) =
+                            resolve_voice(&mut voice_map, &name, &settings.voice, &previous_voice);
+                        previous_voice = voice.clone();
+                        if assigned {
+                            let _ =
+                                tx.send(Event::Assigned(dialog::normalize(&name), voice.clone()));
+                        }
+                        let _ = tx.send(Event::Detected(name.clone(), text.clone(), voice.clone()));
                         *pending.lock().unwrap() = Some(Job {
                             name,
+                            voice,
                             text,
                             at: t,
                             key,
@@ -415,6 +432,29 @@ pub fn preview(exe: String, region: [f32; 4], tx: mpsc::Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_distinct_voice_assignments() {
+        let mut map = BTreeMap::new();
+        let fallback = crate::tts::VOICES[0].0;
+        map.insert("комиссар".into(), fallback.into());
+        let (a, added) = resolve_voice(&mut map, " Комиссар ", fallback, "");
+        assert!(!added);
+        let (b, added) = resolve_voice(&mut map, "Механик", fallback, &a);
+        assert!(added);
+        assert_ne!(a, b);
+        assert_eq!(
+            resolve_voice(&mut map, "  МЕХАНИК ", fallback, &a),
+            (b.clone(), false)
+        );
+        // A restart loads the persisted map; never reassign known speakers.
+        let mut restored: BTreeMap<String, String> =
+            serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+        assert_eq!(resolve_voice(&mut restored, "Комиссар", fallback, &b).0, a);
+        assert_eq!(
+            resolve_voice(&mut restored, "", fallback, &b),
+            (fallback.into(), false)
+        );
+    }
     #[test]
     fn waits_for_game_not_drops() {
         let key = "комиссар: привет товарищ командир";

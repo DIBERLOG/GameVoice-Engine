@@ -52,13 +52,12 @@ pub fn model_path() -> Option<PathBuf> {
             && p.join("config.json").is_file()
     })
 }
-pub struct Tts {
+struct Worker {
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<Value>,
-    cache: VecDeque<(String, Vec<u8>)>,
 }
-impl Tts {
+impl Worker {
     pub fn spawn(root: &Path, stop: &AtomicBool) -> Result<(Self, Value), String> {
         let local = std::fs::read_to_string(root.join("tts.local.json"))
             .ok()
@@ -112,12 +111,7 @@ impl Tts {
                 }
             }
         });
-        let mut engine = Self {
-            child,
-            stdin,
-            rx,
-            cache: VecDeque::new(),
-        };
+        let mut engine = Self { child, stdin, rx };
         let result = engine.response(stop, Duration::from_secs(100))?;
         Ok((engine, result))
     }
@@ -156,34 +150,19 @@ impl Tts {
         path: &Path,
         stop: &AtomicBool,
     ) -> Result<Value, String> {
-        let key = format!("{voice}\0{text}");
-        if let Some(i) = self.cache.iter().position(|(k, _)| k == &key) {
-            let item = self.cache.remove(i).unwrap();
-            std::fs::write(path, &item.1).map_err(|e| e.to_string())?;
-            self.cache.push_back(item);
-            return Ok(json!({"ok":true,"ms":0,"cache":true}));
-        }
         let limited: String = text.chars().take(600).collect();
         let request = json!({"op":"tts","text":limited,"voice":voice,"path":path});
         writeln!(self.stdin, "{}", request).map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         let result = self.response(stop, Duration::from_secs(70))?;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        if data.len() < 44 || &data[..4] != b"RIFF" {
+        if !crate::cache::valid_wav(&data) {
             return Err("Некорректный WAV".into());
-        }
-        if data.len() < 8 * 1024 * 1024 {
-            self.cache.push_back((key, data));
-            while self.cache.len() > 32
-                || self.cache.iter().map(|(_, v)| v.len()).sum::<usize>() > 24 * 1024 * 1024
-            {
-                self.cache.pop_front();
-            }
         }
         Ok(result)
     }
 }
-impl Drop for Tts {
+impl Drop for Worker {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             // The configured GPU worker has no subprocesses; portable Voicebox
@@ -199,5 +178,84 @@ impl Drop for Tts {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+pub struct Tts {
+    root: PathBuf,
+    worker: Option<Worker>,
+    disk: Option<crate::cache::DiskCache>,
+    cache: VecDeque<(String, Vec<u8>)>,
+}
+impl Tts {
+    pub fn new(root: &Path) -> Self {
+        // Only persist known pinned Qwen snapshots. Unversioned portable
+        // Voicebox backends retain session RAM caching.
+        let disk = if root.join("tts.local.json").is_file() {
+            model_path().and_then(|model| {
+                model.file_name().map(|name| {
+                    crate::cache::DiskCache::new(
+                        root.join(".gamevoice-cache"),
+                        format!("qwen-1.7b-ru-seeded-v1:{}", name.to_string_lossy()),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        Self {
+            root: root.into(),
+            worker: None,
+            disk,
+            cache: VecDeque::new(),
+        }
+    }
+    pub fn synthesize(
+        &mut self,
+        text: &str,
+        voice: &str,
+        path: &Path,
+        stop: &AtomicBool,
+    ) -> Result<Value, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err("Остановлено".into());
+        }
+        let limited: String = text.chars().take(600).collect();
+        let key = format!("{voice}\0{limited}");
+        if let Some(i) = self.cache.iter().position(|(k, _)| k == &key) {
+            let item = self.cache.remove(i).unwrap();
+            std::fs::write(path, &item.1).map_err(|e| e.to_string())?;
+            self.cache.push_back(item);
+            return Ok(json!({"ok":true,"ms":0,"cache":true,"cache_source":"ram","voice":voice}));
+        }
+        let start = Instant::now();
+        if let Some(data) = self.disk.as_ref().and_then(|disk| disk.get(&key)) {
+            std::fs::write(path, &data).map_err(|e| e.to_string())?;
+            return Ok(
+                json!({"ok":true,"ms":start.elapsed().as_millis() as u64,"cache":true,"cache_source":"disk","voice":voice}),
+            );
+        }
+        if self.worker.is_none() {
+            self.worker = Some(Worker::spawn(&self.root, stop)?.0);
+        }
+        let mut result = self
+            .worker
+            .as_mut()
+            .unwrap()
+            .synthesize(&limited, voice, path, stop)?;
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        if let Some(disk) = &self.disk {
+            disk.put(&key, &data);
+        }
+        if data.len() < 8 * 1024 * 1024 {
+            self.cache.push_back((key, data));
+            while self.cache.len() > 32
+                || self.cache.iter().map(|(_, v)| v.len()).sum::<usize>() > 24 * 1024 * 1024
+            {
+                self.cache.pop_front();
+            }
+        }
+        result["voice"] = json!(voice);
+        Ok(result)
     }
 }

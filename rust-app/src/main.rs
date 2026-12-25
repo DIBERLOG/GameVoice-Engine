@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
+mod cache;
 mod dialog;
 mod engine;
 mod platform;
@@ -152,6 +153,7 @@ struct App {
     closing: bool,
     logs: Vec<String>,
     live_name: String,
+    live_voice: String,
     live_text: String,
     ocr_ms: f32,
     tts_ms: f32,
@@ -226,6 +228,7 @@ impl App {
             closing: false,
             logs: vec![],
             live_name: String::new(),
+            live_voice: String::new(),
             live_text: String::new(),
             ocr_ms: 0.,
             tts_ms: 0.,
@@ -290,6 +293,7 @@ impl App {
         self.stop = Arc::new(AtomicBool::new(false));
         self.busy = true;
         self.spoken = 0;
+        self.live_voice.clear();
         self.ocr_ms = 0.;
         self.tts_ms = 0.;
         self.status = "Переключись в игру".into();
@@ -318,12 +322,8 @@ impl App {
         let output = self.settings.output_device.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
-                let _ = tx.send(Event::Tts("Загрузка модели Qwen…".into()));
-                let (mut tts, info) = tts::Tts::spawn(&root, &stop)?;
-                let _ = tx.send(Event::Tts(format!(
-                    "CUDA · {}",
-                    info.get("gpu").and_then(Value::as_str).unwrap_or("local")
-                )));
+                let _ = tx.send(Event::Tts("Проверка кэша · Qwen при необходимости…".into()));
+                let mut tts = tts::Tts::new(&root);
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let path = tmp.path().join("test.wav");
                 let t = Instant::now();
@@ -447,8 +447,14 @@ impl App {
                 Event::Status(s) => self.status = s,
                 Event::Tts(s) => self.phase = s,
                 Event::Ocr(ms) => self.ocr_ms = ms,
-                Event::Detected(n, t) => {
+                Event::Assigned(name, voice) => {
+                    self.settings.voice_map.insert(name.clone(), voice.clone());
+                    self.persist();
+                    self.logs.push(format!("Голос закреплён: {name} → {voice}"));
+                }
+                Event::Detected(n, t, voice) => {
                     self.live_name = n;
+                    self.live_voice = voice;
                     self.live_text = t;
                     self.status = "Диалог распознан".into()
                 }
@@ -470,6 +476,7 @@ impl App {
                     };
                     if let Some((n, line)) = dialog::split_dialogue(&t, self.settings.name_line) {
                         self.live_name = n;
+                        self.live_voice.clear();
                         self.live_text = line;
                     }
                 }
@@ -683,7 +690,8 @@ impl App {
         });
         card(ui, |ui| {
             section(ui, "02", "Нейроголоса Qwen");
-            ui.label(RichText::new("Первые четыре — любимая подборка").color(MUTED));
+            ui.label(RichText::new("Новые персонажи получают разные голоса автоматически. Назначения сохраняются по играм.").color(MUTED));
+            ui.label("Голос диалога без имени");
             egui::ComboBox::from_id_salt("voice")
                 .width(ui.available_width())
                 .selected_text(&self.settings.voice)
@@ -705,6 +713,11 @@ impl App {
             });
             ui.separator();
             ui.label("Персонаж → голос");
+            if self.busy {
+                ui.label(
+                    RichText::new("Останови озвучку для ручного изменения голоса").color(MUTED),
+                );
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.speaker)
                     .hint_text("Имя из субтитров")
@@ -718,10 +731,14 @@ impl App {
                         ui.selectable_value(&mut self.mapping, name.into(), name);
                     }
                 });
-            if ui.button("Назначить").clicked() && !self.speaker.trim().is_empty() {
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Назначить"))
+                .clicked()
+                && !self.speaker.trim().is_empty()
+            {
                 self.settings
                     .voice_map
-                    .insert(self.speaker.trim().to_lowercase(), self.mapping.clone());
+                    .insert(dialog::normalize(&self.speaker), self.mapping.clone());
                 self.persist()
             }
             for (name, voice) in &self.settings.voice_map {
@@ -821,6 +838,9 @@ impl App {
                 ui.label(RichText::new("Ожидание субтитров…").color(MUTED));
             } else {
                 ui.label(RichText::new(&self.live_name).size(16.).strong().color(ACC));
+                if !self.live_voice.is_empty() {
+                    ui.label(RichText::new(format!("Голос: {}", self.live_voice)).color(MUTED));
+                }
                 ui.label(&self.live_text);
             }
             if let Some(tex) = &self.preview {
@@ -956,8 +976,8 @@ fn cli(root: &Path) -> Result<bool, String> {
     }
     if args.iter().any(|x| x == "--tts-smoke") {
         let stop = AtomicBool::new(false);
-        let (mut tts, info) = tts::Tts::spawn(root, &stop)?;
-        println!("READY {info}");
+        let mut tts = tts::Tts::new(root);
+        println!("READY (lazy model)");
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let path = tmp.path().join("test.wav");
         println!("TTS {}", tts.synthesize("Привет!", "Serena", &path, &stop)?);

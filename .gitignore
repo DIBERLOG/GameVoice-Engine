@@ -10,3 +10,5 @@ tts.local.json
 *.new
 
 rust-app/target/
+
+.gamevoice-cache/
