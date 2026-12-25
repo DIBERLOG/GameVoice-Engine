@@ -45,6 +45,7 @@ def main():
     for line in sys.stdin:
         try:
             request=json.loads(line)
+            if request.get("op")=="quit": break
             if request.get("op")!="tts": raise ValueError("Invalid request")
             text=request["text"].strip()
             voice=request["voice"]

@@ -8,3 +8,5 @@ profiles.local.json
 tts.local.json
 .voicebox-smoke/
 *.new
+
+rust-app/target/
