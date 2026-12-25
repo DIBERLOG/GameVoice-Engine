@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.wav
+*.png
+profiles.local.json
+
+tts.local.json
+.voicebox-smoke/
+*.new

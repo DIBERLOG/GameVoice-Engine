@@ -1,0 +1,4 @@
+{
+  "python": "C:/path/to/qwen-venv/Scripts/python.exe",
+  "torch_site": "C:/path/to/cuda-venv/Lib/site-packages"
+}
