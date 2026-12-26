@@ -30,6 +30,7 @@ pub enum Event {
     Assigned(String, String),
     Detected(String, String, String),
     AudioStart(f32),
+    PlaybackActive(bool),
     Spoken(f32, String),
     Log(String),
     Preview(Frame, String),
@@ -344,6 +345,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         part.total,
                         play.device
                     )));
+                    let _ = tx.send(Event::PlaybackActive(true));
                     let mut paused = false;
                     let mut completed = false;
                     let mut device_failed = false;
@@ -374,6 +376,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                                 if !paused {
                                     play.pause();
                                     paused = true;
+                                    let _ = tx.send(Event::PlaybackActive(false));
                                     let _ = tx.send(Event::Tts("Пауза · вернись в игру".into()));
                                 }
                             }
@@ -381,6 +384,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                                 if paused {
                                     play.resume();
                                     paused = false;
+                                    let _ = tx.send(Event::PlaybackActive(true));
                                     let _ = tx.send(Event::Tts(format!(
                                         "Воспроизвожу → {}",
                                         play.device
@@ -394,6 +398,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                         }
                         thread::sleep(Duration::from_millis(35));
                     }
+                    let _ = tx.send(Event::PlaybackActive(false));
                     if completed {
                         last_end = Some((part.id, Instant::now()));
                         let _ = tx.send(Event::Spoken(

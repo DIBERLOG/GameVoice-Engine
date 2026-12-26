@@ -5,8 +5,11 @@ mod dialog;
 mod engine;
 mod platform;
 mod tts;
+mod ui;
+#[cfg(test)]
+mod ui_snapshot;
 
-use eframe::egui::{self, Align2, Color32 as C, FontId, RichText, Stroke};
+use eframe::egui;
 use engine::{Event, Settings};
 use platform::Game;
 use serde_json::{json, Value};
@@ -22,12 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BG: C = C::from_rgb(9, 15, 24);
-const CARD: C = C::from_rgb(20, 30, 44);
-const LINE: C = C::from_rgb(36, 56, 74);
-const ACC: C = C::from_rgb(51, 221, 195);
-const TEXT: C = C::from_rgb(232, 241, 248);
-const MUTED: C = C::from_rgb(139, 159, 180);
 const MTA: [f32; 4] = [0.27, 0.765, 0.60, 0.225];
 const DEFAULT: [f32; 4] = [0.1, 0.68, 0.8, 0.27];
 
@@ -46,11 +43,40 @@ fn root() -> PathBuf {
     }
     PathBuf::from(".")
 }
+fn read_profile(root: &Path) -> std::io::Result<Value> {
+    let path = root.join("profiles.local.json");
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e),
+    };
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Профиль повреждён; исходный файл сохранён",
+        )
+    })?;
+    if !v.is_object() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Неверный формат профиля; исходный файл сохранён",
+        ));
+    }
+    Ok(v)
+}
 fn load(root: &Path) -> Value {
-    std::fs::read_to_string(root.join("profiles.local.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_else(|| json!({}))
+    // Safe display fallback only: save still refuses to overwrite a malformed
+    // profile; data must be explicitly recovered before replacement.
+    read_profile(root).unwrap_or_else(|_| json!({}))
+}
+fn atomic_json(root: &Path, target: &Path, value: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|e| e.error)?;
+    Ok(())
 }
 fn region(v: &Value, fallback: [f32; 4]) -> [f32; 4] {
     if let Some(a) = v.as_array() {
@@ -99,7 +125,11 @@ fn settings(v: &Value) -> Settings {
     }
 }
 fn save(root: &Path, game: &str, s: &Settings) -> std::io::Result<()> {
-    let mut v = load(root);
+    let mut v = read_profile(root)?;
+    let target = root.join("profiles.local.json");
+    if target.is_file() {
+        atomic_json(root, &root.join("profiles.local.json.bak"), &v)?;
+    }
     v["game"] = json!(game);
     v["exe"] = json!(s.exe);
     v["region"] = json!(s.region.map(|x| x.to_string()));
@@ -111,8 +141,7 @@ fn save(root: &Path, game: &str, s: &Settings) -> std::io::Result<()> {
         v["game_profiles"] = json!({})
     }
     v["game_profiles"][s.exe.to_lowercase()] = json!({"region":s.region.map(|x|x.to_string()),"voice":s.voice,"voice_map":s.voice_map,"lang":"ru"});
-    let target = root.join("profiles.local.json");
-    std::fs::write(&target, serde_json::to_string_pretty(&v)?)
+    atomic_json(root, &target, &v)
 }
 fn installed(root: PathBuf, tx: mpsc::Sender<Vec<Game>>) {
     std::thread::spawn(move || {
@@ -140,6 +169,24 @@ fn installed(root: PathBuf, tx: mpsc::Sender<Vec<Game>>) {
         let _ = tx.send(result);
     });
 }
+// Aggregate only GameVoice cache metadata, never read private dialogue keys.
+fn cache_stats(root: &Path) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(root.join(".gamevoice-cache")) else {
+        return (0, 0);
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name();
+            let n = n.to_str()?;
+            if n.len() != 26 || !n.starts_with("voice-") || !n.ends_with(".gvc") {
+                return None;
+            }
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            m.is_file().then_some(m.len())
+        })
+        .fold((0usize, 0u64), |(n, b), x| (n + 1, b.saturating_add(x)))
+}
 struct App {
     root: PathBuf,
     settings: Settings,
@@ -151,6 +198,10 @@ struct App {
     stop: Arc<AtomicBool>,
     busy: bool,
     closing: bool,
+    playback_active: bool,
+    cache_entries: usize,
+    cache_bytes: u64,
+    ui_prefs: ui::UiPrefs,
     logs: Vec<String>,
     live_name: String,
     live_voice: String,
@@ -166,52 +217,48 @@ struct App {
     mapping: String,
     preview: Option<egui::TextureHandle>,
     preview_text: String,
-    started: Instant,
     last_watch: Instant,
     audio_devices: Vec<String>,
     system_output: String,
 }
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = CARD;
-        style.visuals.widgets.noninteractive.bg_fill = CARD;
-        style.visuals.widgets.inactive.bg_fill = C::from_rgb(28, 44, 61);
-        style.visuals.widgets.hovered.bg_fill = C::from_rgb(36, 67, 81);
-        style.visuals.widgets.active.bg_fill = C::from_rgb(20, 115, 113);
-        style.visuals.selection.bg_fill = C::from_rgb(20, 106, 100);
-        style.visuals.override_text_color = Some(TEXT);
-        style.visuals.extreme_bg_color = BG;
-        style.visuals.faint_bg_color = C::from_rgb(15, 24, 36);
-        style.visuals.code_bg_color = BG;
-        style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
-        for widget in [
-            &mut style.visuals.widgets.noninteractive,
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-            &mut style.visuals.widgets.open,
-        ] {
-            widget.weak_bg_fill = widget.bg_fill;
-            widget.fg_stroke = Stroke::new(1.0_f32, TEXT);
-            widget.bg_stroke = Stroke::new(1.0_f32, LINE);
+    #[cfg(test)]
+    fn fixture(root: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (game_tx, game_rx) = mpsc::channel();
+        let game = "Учебная игра".to_string();
+        let exe = "Example.exe".to_string();
+        let mut voice_map = BTreeMap::new();
+        voice_map.insert("комиссар".into(), tts::VOICES[0].0.into());
+        Self {
+            root, settings: Settings { exe:exe.clone(), region:DEFAULT,voice:tts::VOICES[0].0.into(),voice_map,name_line:false,output_device:"Тестовые наушники".into()},
+            game:game.clone(),status:"Диалог распознан".into(),phase:"Воспроизвожу 1/2".into(),
+            tx,rx,stop:Arc::new(AtomicBool::new(false)),busy:false,closing:false,playback_active:false,
+            cache_entries:12,cache_bytes:3*1024*1024,ui_prefs:ui::UiPrefs::default(),logs:vec!["Тестовая реплика выполнена".into()],
+            live_name:"Комиссар".into(),live_voice:tts::VOICES[0].0.into(),live_text:"Привет! Проверяем отображение длинной реплики без захвата экрана и без запуска нейросети.".into(),
+            ocr_ms:32.,tts_ms:1200.,spoken:3,
+            game_list:vec![Game{name:game,exe,pid:42,source:"Проверка".into()},Game{name:"Другая игра".into(),exe:"Other.exe".into(),pid:0,source:"Steam".into()}],
+            game_rx,game_tx,search:String::new(),speaker:String::new(),mapping:tts::VOICES[0].0.into(),
+            preview:None,preview_text:String::new(),last_watch:Instant::now(),
+            audio_devices:vec!["Тестовые наушники".into(),"Тестовые динамики".into()],system_output:"Тестовые наушники".into(),
         }
-        style.visuals.widgets.open.bg_fill = CARD;
-        style.visuals.widgets.open.weak_bg_fill = CARD;
-        style.spacing.item_spacing = egui::vec2(10., 10.);
-        style.spacing.button_padding = egui::vec2(12., 8.);
-        cc.egui_ctx.set_style_of(egui::Theme::Dark, style.clone());
-        cc.egui_ctx.set_style_of(egui::Theme::Light, style);
+    }
+
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let root = root();
-        let data = load(&root);
+        let ui_prefs = ui::UiPrefs::load(&root);
+        ui::apply_theme(&cc.egui_ctx, &ui_prefs);
+        let loaded = read_profile(&root);
+        let initial_status = match &loaded {
+            Ok(_) => "Готово к захвату".to_string(),
+            Err(e) => format!("Настройки: {e}"),
+        };
+        let data = loaded.unwrap_or_else(|_| json!({}));
         let settings = settings(&data);
         let (tx, rx) = mpsc::channel();
         let (game_tx, game_rx) = mpsc::channel();
         installed(root.clone(), game_tx.clone());
+        let (cache_entries, cache_bytes) = cache_stats(&root);
         Self {
             root,
             settings,
@@ -219,13 +266,17 @@ impl App {
                 .as_str()
                 .unwrap_or("Многобашенная академия")
                 .into(),
-            status: "Готово к захвату".into(),
-            phase: "Qwen3-TTS · CUDA".into(),
+            status: initial_status,
+            phase: "Готов к локальному синтезу".into(),
             tx,
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             busy: false,
             closing: false,
+            playback_active: false,
+            cache_entries,
+            cache_bytes,
+            ui_prefs,
             logs: vec![],
             live_name: String::new(),
             live_voice: String::new(),
@@ -241,7 +292,6 @@ impl App {
             mapping: tts::VOICES[0].0.into(),
             preview: None,
             preview_text: String::new(),
-            started: Instant::now(),
             last_watch: Instant::now(),
             audio_devices: audio::devices(),
             system_output: audio::default_device(),
@@ -292,6 +342,7 @@ impl App {
         self.persist();
         self.stop = Arc::new(AtomicBool::new(false));
         self.busy = true;
+        self.playback_active = false;
         self.spoken = 0;
         self.live_voice.clear();
         self.ocr_ms = 0.;
@@ -337,6 +388,7 @@ impl App {
                     return Ok(());
                 }
                 let playback = audio::Playback::file(&output, &path)?;
+                let _ = tx.send(Event::PlaybackActive(true));
                 let _ = tx.send(Event::Tts(format!("Воспроизвожу → {}", playback.device)));
                 let latency = t.elapsed().as_secs_f32() * 1000.0;
                 let _ = tx.send(Event::AudioStart(latency));
@@ -363,6 +415,7 @@ impl App {
                     let _ = tx.send(Event::Log(e));
                 }
             }
+            let _ = tx.send(Event::PlaybackActive(false));
             let _ = tx.send(Event::Done);
         });
     }
@@ -378,6 +431,7 @@ impl App {
         std::thread::spawn(move || {
             match audio::Playback::tone(&output) {
                 Ok(p) => {
+                    let _ = tx.send(Event::PlaybackActive(true));
                     let _ = tx.send(Event::Status(format!("Тестовый сигнал → {}", p.device)));
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while !p.finished()
@@ -404,6 +458,7 @@ impl App {
                     let _ = tx.send(Event::Tts(format!("Ошибка аудио: {e}")));
                 }
             }
+            let _ = tx.send(Event::PlaybackActive(false));
             let _ = tx.send(Event::Done);
         });
     }
@@ -429,6 +484,7 @@ impl App {
         }
         if self.last_watch.elapsed() > Duration::from_secs(5) {
             self.last_watch = Instant::now();
+            (self.cache_entries, self.cache_bytes) = cache_stats(&self.root);
             let running = platform::running_games();
             let mut list = running.clone();
             for mut g in self.game_list.drain(..) {
@@ -468,6 +524,7 @@ impl App {
                     self.status = "Диалог распознан".into()
                 }
                 Event::AudioStart(ms) => self.tts_ms = ms,
+                Event::PlaybackActive(active) => self.playback_active = active,
                 Event::Spoken(ms, line) => {
                     self.spoken += 1;
                     self.logs.push(format!("{} мс · {line}", ms.round() as u32))
@@ -491,6 +548,7 @@ impl App {
                 }
                 Event::Done => {
                     self.busy = false;
+                    self.playback_active = false;
                     self.phase = "Qwen остановлен · память освобождена".into();
                     self.status = "Готово".into();
                     if self.closing {
@@ -503,413 +561,6 @@ impl App {
             self.logs.drain(..self.logs.len() - 120);
         }
     }
-    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            let (r, response) = ui.allocate_exact_size(
-                egui::vec2((ui.available_width() - 155.).max(200.), 56.),
-                egui::Sense::drag(),
-            );
-            if response.drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if response.double_clicked() {
-                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-            }
-            let paint = ui.painter();
-            let icon = egui::Rect::from_min_size(r.min + egui::vec2(4., 4.), egui::vec2(46., 46.));
-            paint.rect_filled(icon, 12., ACC);
-            paint.text(
-                icon.center(),
-                Align2::CENTER_CENTER,
-                "GV",
-                FontId::proportional(21.),
-                BG,
-            );
-            paint.text(
-                r.min + egui::vec2(64., 4.),
-                Align2::LEFT_TOP,
-                "GameVoice Engine",
-                FontId::proportional(26.),
-                TEXT,
-            );
-            paint.text(
-                r.min + egui::vec2(65., 35.),
-                Align2::LEFT_TOP,
-                "RUST  /  LOCAL AI  /  CUDA",
-                FontId::proportional(11.),
-                MUTED,
-            );
-            if ui.button("—").clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
-            }
-            if ui.button("□").clicked() {
-                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max))
-            }
-            if ui.button("×").clicked() {
-                self.closing = true;
-                if self.busy {
-                    self.halt()
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-                }
-            }
-        });
-    }
-    fn rail(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("01  ЗАХВАТ").color(ACC).strong());
-                ui.label(RichText::new("›").color(MUTED));
-                ui.label(RichText::new("02  OCR").color(ACC).strong());
-                ui.label(RichText::new("›").color(MUTED));
-                ui.label(RichText::new("03  ПЕРСОНАЖ").color(ACC).strong());
-                ui.label(RichText::new("›").color(MUTED));
-                ui.label(RichText::new("04  CUDA TTS").color(ACC).strong());
-            });
-            let (r, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.), egui::Sense::hover());
-            let t = self.started.elapsed().as_secs_f32();
-            for i in 0..48 {
-                let x = r.left() + i as f32 * r.width() / 48.;
-                let wave = if self.busy {
-                    ((t * 5. + i as f32 * 0.29).sin() + 1.) * 0.5
-                } else {
-                    ((t * 1.6 + i as f32 * 0.19).sin() + 1.) * 0.15
-                };
-                let h = 2. + wave * 15.;
-                let color = if self.busy {
-                    C::from_rgb(40, (137. + wave * 80.) as u8, (140. + wave * 45.) as u8)
-                } else {
-                    C::from_rgb(36, 69, 77)
-                };
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(x, r.center().y - h / 2.),
-                        egui::pos2(x, r.center().y + h / 2.),
-                    ],
-                    Stroke::new(3.0_f32, color),
-                );
-            }
-        });
-    }
-    fn left(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            section(ui, "01", "Игра и захват");
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Найдено: {} · запущено: {}",
-                        self.game_list.len(),
-                        self.game_list.iter().filter(|g| g.pid != 0).count()
-                    ))
-                    .color(ACC),
-                );
-                if ui.button("Обновить").clicked() {
-                    installed(self.root.clone(), self.game_tx.clone())
-                }
-            });
-            ui.text_edit_singleline(&mut self.search);
-            let mut select = None;
-            egui::ComboBox::from_id_salt("game_list")
-                .selected_text(&self.game)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for g in &self.game_list {
-                        if !self.search.is_empty()
-                            && !g.name.to_lowercase().contains(&self.search.to_lowercase())
-                        {
-                            continue;
-                        }
-                        if ui
-                            .selectable_label(
-                                g.exe == self.settings.exe,
-                                format!("{}  [{}]", g.name, g.source),
-                            )
-                            .clicked()
-                        {
-                            select = Some(g.clone())
-                        }
-                    }
-                });
-            if let Some(g) = select {
-                self.select(&g)
-            }
-            ui.label(RichText::new("Процесс (.exe)").color(MUTED));
-            ui.add_enabled(
-                !self.busy,
-                egui::TextEdit::singleline(&mut self.settings.exe).desired_width(f32::INFINITY),
-            );
-            self.settings.name_line = self
-                .settings
-                .exe
-                .eq_ignore_ascii_case("Multi Turret Academy.exe");
-            ui.separator();
-            ui.label(RichText::new("Область диалога · доли игрового окна").strong());
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                for i in 0..4 {
-                    ui.vertical(|ui| {
-                        ui.label(["X", "Y", "Ширина", "Высота"][i]);
-                        changed |= ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::DragValue::new(&mut self.settings.region[i])
-                                    .range(0.0..=1.0)
-                                    .speed(0.005)
-                                    .max_decimals(3),
-                            )
-                            .changed();
-                    });
-                }
-            });
-            if changed {
-                self.persist()
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Авто-область"))
-                    .clicked()
-                {
-                    self.settings.region = if self.settings.name_line {
-                        MTA
-                    } else {
-                        DEFAULT
-                    };
-                    self.persist();
-                    self.status = if self.settings.name_line {
-                        "Калибровка Многобашенной академии применена"
-                    } else {
-                        "Область нижних субтитров применена"
-                    }
-                    .into();
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Снимок + OCR (3 сек.)"))
-                    .clicked()
-                {
-                    engine::preview(
-                        self.settings.exe.clone(),
-                        self.settings.region,
-                        self.tx.clone(),
-                    )
-                }
-            });
-        });
-        card(ui, |ui| {
-            section(ui, "02", "Нейроголоса Qwen");
-            ui.label(RichText::new("Новые персонажи получают разные голоса автоматически. Назначения сохраняются по играм.").color(MUTED));
-            ui.label("Голос диалога без имени");
-            egui::ComboBox::from_id_salt("voice")
-                .width(ui.available_width())
-                .selected_text(&self.settings.voice)
-                .show_ui(ui, |ui| {
-                    for (name, _) in tts::VOICES {
-                        ui.selectable_value(&mut self.settings.voice, name.into(), name);
-                    }
-                });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Тест голоса"))
-                    .clicked()
-                {
-                    self.test_voice()
-                }
-                if ui.button("Сохранить").clicked() {
-                    self.persist()
-                }
-            });
-            ui.separator();
-            ui.label("Персонаж → голос");
-            if self.busy {
-                ui.label(
-                    RichText::new("Останови озвучку для ручного изменения голоса").color(MUTED),
-                );
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.speaker)
-                    .hint_text("Имя из субтитров")
-                    .desired_width(f32::INFINITY),
-            );
-            egui::ComboBox::from_id_salt("map")
-                .selected_text(&self.mapping)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for (name, _) in tts::VOICES {
-                        ui.selectable_value(&mut self.mapping, name.into(), name);
-                    }
-                });
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Назначить"))
-                .clicked()
-                && !self.speaker.trim().is_empty()
-            {
-                self.settings
-                    .voice_map
-                    .insert(dialog::normalize(&self.speaker), self.mapping.clone());
-                self.persist()
-            }
-            for (name, voice) in &self.settings.voice_map {
-                ui.label(RichText::new(format!("{name} → {voice}")).color(MUTED));
-            }
-        });
-    }
-    fn right(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            section(ui, "03", "Панель управления");
-            ui.label(RichText::new("Аудиовыход").strong());
-            let mut changed = false;
-            ui.add_enabled_ui(!self.busy, |ui| {
-                egui::ComboBox::from_id_salt("audio_output")
-                    .selected_text(&self.settings.output_device)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for device in &self.audio_devices {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.settings.output_device,
-                                    device.clone(),
-                                    device,
-                                )
-                                .changed();
-                        }
-                    });
-            });
-            if changed {
-                self.persist();
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Проверить звук"))
-                    .clicked()
-                {
-                    self.test_output();
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Обновить устройства"))
-                    .clicked()
-                {
-                    self.audio_devices = audio::devices();
-                    self.system_output = audio::default_device();
-                }
-            });
-            ui.label(
-                RichText::new(format!("По умолчанию Windows: {}", self.system_output))
-                    .color(MUTED)
-                    .size(11.),
-            );
-            ui.label(RichText::new(&self.status).strong().size(17.));
-            ui.label(RichText::new(&self.phase).color(ACC));
-            ui.horizontal(|ui| {
-                let start =
-                    egui::Button::new(RichText::new("▶  НАЧАТЬ ОЗВУЧКУ").color(BG).strong())
-                        .fill(ACC)
-                        .min_size(egui::vec2(230., 42.));
-                if ui.add_enabled(!self.busy, start).clicked() {
-                    self.start()
-                }
-                if ui
-                    .add_enabled(
-                        self.busy,
-                        egui::Button::new("■ СТОП").min_size(egui::vec2(92., 42.)),
-                    )
-                    .clicked()
-                {
-                    self.halt()
-                }
-            });
-            ui.columns(3, |cs| {
-                metric(
-                    &mut cs[0],
-                    "ЦИКЛ OCR",
-                    if self.ocr_ms > 0. {
-                        format!("{:0.0} мс", self.ocr_ms)
-                    } else {
-                        "—".into()
-                    },
-                );
-                metric(
-                    &mut cs[1],
-                    "ДО ВЫВОДА",
-                    if self.tts_ms > 0. {
-                        format!("{:0.1} с", self.tts_ms / 1000.)
-                    } else {
-                        "—".into()
-                    },
-                );
-                metric(&mut cs[2], "ФРАГМЕНТЫ", self.spoken.to_string());
-            });
-        });
-        card(ui, |ui| {
-            section(ui, "04", "Текущий диалог");
-            if self.live_text.is_empty() {
-                ui.label(RichText::new("Ожидание субтитров…").color(MUTED));
-            } else {
-                ui.label(RichText::new(&self.live_name).size(16.).strong().color(ACC));
-                if !self.live_voice.is_empty() {
-                    ui.label(RichText::new(format!("Голос: {}", self.live_voice)).color(MUTED));
-                }
-                ui.label(&self.live_text);
-            }
-            if let Some(tex) = &self.preview {
-                let size = tex.size_vec2();
-                let w = ui.available_width();
-                ui.add(
-                    egui::Image::new(tex)
-                        .fit_to_exact_size(egui::vec2(w, (size.y * w / size.x).min(160.))),
-                );
-                ui.label(RichText::new(&self.preview_text).color(MUTED).size(11.));
-            }
-        });
-        card(ui, |ui| {
-            section(ui, "05", "Журнал");
-            if ui.button("Очистить").clicked() {
-                self.logs.clear()
-            }
-            egui::ScrollArea::vertical()
-                .max_height(190.)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if self.logs.is_empty() {
-                        ui.label(RichText::new("Реплики появятся здесь.").color(MUTED));
-                    }
-                    for log in &self.logs {
-                        ui.label(log);
-                        ui.separator();
-                    }
-                });
-        });
-    }
-}
-fn section(ui: &mut egui::Ui, n: &str, title: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(n).color(ACC).strong());
-        ui.label(RichText::new(title).size(19.).strong());
-    });
-}
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(12.)
-        .inner_margin(14.)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui);
-        });
-    ui.add_space(8.);
-}
-fn metric(ui: &mut egui::Ui, title: &str, value: String) {
-    egui::Frame::new()
-        .fill(BG)
-        .corner_radius(8.)
-        .inner_margin(9.)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(value).color(ACC).size(20.).strong());
-            ui.label(RichText::new(title).color(MUTED).size(10.));
-        });
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -919,27 +570,19 @@ impl eframe::App for App {
             self.closing = true;
             self.halt();
         }
-        let interval = if self.busy {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_millis(100)
-        };
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // Poll mpsc without animating or redrawing at 30Hz while idle.
+        let interval =
+            if self.playback_active && focused && !minimized && !self.ui_prefs.reduced_motion {
+                Duration::from_millis(33)
+            } else if self.busy {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(300)
+            };
         ctx.request_repaint_after(interval);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(18.))
-            .show(ctx, |ui| {
-                self.header(ui, ctx);
-                ui.add_space(7.);
-                self.rail(ui);
-                ui.columns(2, |cols| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("left_scroll")
-                        .show(&mut cols[0], |ui| self.left(ui));
-                    egui::ScrollArea::vertical()
-                        .id_salt("right_scroll")
-                        .show(&mut cols[1], |ui| self.right(ui));
-                });
-            });
+        ui::show(self, ctx);
     }
 }
 impl Drop for App {
@@ -1070,9 +713,9 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GameVoice Engine · Rust")
-            .with_inner_size([1130., 790.])
-            .with_min_inner_size([900., 620.])
+            .with_title("GameVoice Engine · v0.4")
+            .with_inner_size([1180., 810.])
+            .with_min_inner_size([860., 600.])
             .with_decorations(false),
         ..Default::default()
     };
@@ -1081,4 +724,48 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    fn fixture() -> Settings {
+        Settings {
+            exe: "Test.exe".into(),
+            region: [0.1, 0.2, 0.3, 0.4],
+            voice: tts::VOICES[0].0.into(),
+            voice_map: BTreeMap::new(),
+            name_line: false,
+            output_device: "Fixture audio".into(),
+        }
+    }
+    #[test]
+    fn malformed_profile_not_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("profiles.local.json");
+        std::fs::write(&file, b"{invalid").unwrap();
+        assert!(save(temp.path(), "Game", &fixture()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{invalid");
+        assert!(!temp.path().join("profiles.local.json.bak").exists());
+    }
+    #[test]
+    fn valid_profile_backup_preserves_unknown_fields_and_voices() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("profiles.local.json");
+        let prior = json!({"game":"First", "extra":{"keep":true}, "voice_map":{"character":"Serena · женский"}});
+        std::fs::write(&file, serde_json::to_vec(&prior).unwrap()).unwrap();
+        let mut cfg = fixture();
+        cfg.voice_map
+            .insert("character".into(), "Serena · женский".into());
+        save(temp.path(), "Second", &cfg).unwrap();
+        let current = read_profile(temp.path()).unwrap();
+        assert_eq!(current["game"], "Second");
+        assert_eq!(current["extra"]["keep"], true);
+        assert_eq!(current["voice_map"]["character"], "Serena · женский");
+        let backup: Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("profiles.local.json.bak")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup, prior);
+    }
 }

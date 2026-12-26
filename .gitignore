@@ -12,3 +12,7 @@ tts.local.json
 rust-app/target/
 
 .gamevoice-cache/
+
+ui.local.json
+
+profiles.local.json.bak
