@@ -37,7 +37,7 @@ fn render(ctx: &egui::Context, output: egui::FullOutput, width: usize, height: u
         };
         let clip = clipped.clip_rect;
         let texture = textures.get(&mesh.texture_id);
-        for triangle in mesh.indices.chunks_exact(3) {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
             let v = [
                 mesh.vertices[triangle[0] as usize],
                 mesh.vertices[triangle[1] as usize],
@@ -107,11 +107,12 @@ fn render(ctx: &egui::Context, output: egui::FullOutput, width: usize, height: u
             }
         }
     }
-    let mut f = std::fs::File::create(path).unwrap();
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     write!(f, "P6\n{width} {height}\n255\n").unwrap();
     for pixel in pixels {
         f.write_all(&pixel).unwrap();
     }
+    f.flush().unwrap();
 }
 #[test]
 fn export_headless_session_preview_when_requested() {
@@ -121,17 +122,70 @@ fn export_headless_session_preview_when_requested() {
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).unwrap();
     let fixture = tempfile::tempdir().unwrap();
-    for light in [false, true] {
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900., 360.),
+        )),
+        ..Default::default()
+    };
+    let output = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(27, 31, 42)))
+            .show(ctx, |ui| {
+                crate::ui_art::orbital(ui, false, 360.);
+            });
+    });
+    render(&ctx, output, 900, 360, &dir.join("orbit.ppm"));
+    use ui::Page::*;
+    for (name, page, light, width, height, playing) in [
+        ("light", Session, true, 1180, 810, true),
+        ("dark", Session, false, 1180, 810, true),
+        ("idle", Session, true, 1180, 810, false),
+        ("games", Games, false, 1180, 810, false),
+        ("voices", Voices, true, 1180, 810, false),
+        ("settings", Settings, false, 860, 600, false),
+        ("compact", Session, true, 580, 460, false),
+        ("narrow", Session, false, 860, 600, true),
+        ("history", History, true, 860, 600, false),
+        ("diagnostics", Diagnostics, false, 860, 600, false),
+    ] {
         let ctx = egui::Context::default();
         let mut app = App::fixture(fixture.path().into());
         app.ui_prefs =
             serde_json::from_value(serde_json::json!({"light":light,"reduced_motion":true}))
                 .unwrap();
-        app.busy = true;
-        app.playback_active = true;
+        app.ui_prefs.page = page;
+        if playing {
+            app.activity = super::Activity::Dubbing;
+            app.playback_active = true;
+            app.live_text =
+                "Слышишь? За перевалом уже гудят моторы. Нужно успеть до рассвета.".into();
+            app.settings
+                .voice_map
+                .insert("механик".into(), super::tts::VOICES[4].0.into());
+            app.logs = vec![
+                "Механик · Ryan · Я проверю двигатель.".into(),
+                "Голос закреплён за комиссаром".into(),
+            ];
+        } else {
+            app.status = "Озвучка выключена".into();
+            app.phase.clear();
+            app.reset_dialogue();
+            app.logs.clear();
+            if name == "history" {
+                app.logs = vec![
+                    "Проверка звука завершена".into(),
+                    "Голос закреплён за комиссаром".into(),
+                ];
+            }
+        }
+        if name == "compact" || name == "settings" {
+            app.settings.output_device =
+                "Динамики и наушники (USB Audio Device Windows High Definition Audio)".into();
+        }
         ui::apply_theme(&ctx, &app.ui_prefs);
-        let width = 1180;
-        let height = 810;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -139,13 +193,14 @@ fn export_headless_session_preview_when_requested() {
             )),
             ..Default::default()
         };
-        let output = ctx.run(raw, |ctx| ui::show(&mut app, ctx));
+        let mut output = ctx.run(raw.clone(), |ctx| ui::show(&mut app, ctx));
+        output.append(ctx.run(raw, |ctx| ui::show(&mut app, ctx)));
         render(
             &ctx,
             output,
             width,
             height,
-            &dir.join(if light { "light.ppm" } else { "dark.ppm" }),
+            &dir.join(format!("{name}.ppm")),
         );
     }
 }

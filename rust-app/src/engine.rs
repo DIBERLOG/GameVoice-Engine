@@ -34,6 +34,7 @@ pub enum Event {
     PlaybackActive(bool),
     Spoken(f32, String),
     Log(String),
+    Failure(String),
     Preview(Frame, String),
     Done,
 }
@@ -174,7 +175,9 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
         let tmp = match tempfile::tempdir() {
             Ok(x) => x,
             Err(e) => {
-                let _ = tx.send(Event::Log(e.to_string()));
+                let _ = tx.send(Event::Failure(format!(
+                    "Не удалось создать временную папку: {e}"
+                )));
                 stop.store(true, Ordering::Release);
                 let _ = tx.send(Event::Done);
                 return;
@@ -219,8 +222,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                             Err(e) => {
                                 let _ = std::fs::remove_file(&path);
                                 if !stop.load(Ordering::Acquire) {
-                                    let _ = tx.send(Event::Log(format!("Qwen: {e}")));
-                                    let _ = tx.send(Event::Tts(format!("Ошибка синтеза: {e}")));
+                                    let _ = tx.send(Event::Failure(format!("Ошибка синтеза: {e}")));
                                 }
                                 stop.store(true, Ordering::Release);
                                 break;
@@ -451,7 +453,7 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
         let ocr = match Ocr::new("ru") {
             Ok(x) => x,
             Err(e) => {
-                let _ = tx.send(Event::Log(format!("OCR: {e}")));
+                let _ = tx.send(Event::Failure(format!("Ошибка запуска OCR: {e}")));
                 stop.store(true, Ordering::Release);
                 let _ = speech.join();
                 let _ = playback.join();
@@ -566,29 +568,49 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
         let _ = tx.send(Event::Done);
     });
 }
-pub fn preview(exe: String, region: [f32; 4], tx: mpsc::Sender<Event>) {
+pub fn preview(exe: String, region: [f32; 4], tx: mpsc::Sender<Event>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let _ = tx.send(Event::Status(
-            "Переключись в игру: снимок через 3 секунды".into(),
-        ));
-        thread::sleep(Duration::from_secs(3));
-        match platform::capture_game(&exe, region).and_then(|frame| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if stop.load(Ordering::Acquire) {
+            let _ = tx.send(Event::Done);
+            return;
+        }
+        let _ = tx.send(Event::Status("Распознаю субтитры…".into()));
+        let result = platform::capture_game(&exe, region).and_then(|frame| {
             let ocr = Ocr::new("ru")?;
             let text = ocr.read(&frame)?;
             Ok((frame, text))
-        }) {
-            Ok((f, t)) => {
-                let _ = tx.send(Event::Preview(f, t));
-            }
-            Err(e) => {
-                let _ = tx.send(Event::Status(e));
-            }
+        });
+        if !stop.load(Ordering::Acquire) {
+            let _ = tx.send(match result {
+                Ok((f, t)) => Event::Preview(f, t),
+                Err(e) => Event::Failure(format!("Снимок не получен: {e}")),
+            });
         }
+        let _ = tx.send(Event::Done);
     });
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_preview_completes_without_capturing() {
+        let (tx, rx) = mpsc::channel();
+        preview(
+            "AbsentFixture.exe".into(),
+            crate::DEFAULT,
+            tx,
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Done)
+        ));
+    }
+
     #[test]
     fn stable_distinct_voice_assignments() {
         let mut map = BTreeMap::new();

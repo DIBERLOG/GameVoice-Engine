@@ -1,223 +1,281 @@
-//! Original procedural monochrome "voice orbit" artwork.
-//! Static vector mesh, no image asset, shader, capture, or second GPU model.
-use eframe::egui::{self, epaint::Mesh, Color32, Pos2, Rect, Shape};
+//! The session artwork is generated locally. Project the glass and metal once,
+//! then animate a single glint along the visible portion of the orbit.
+use eframe::egui::{self, epaint::Mesh, Color32, ColorImage, Pos2, Rect, Shape, Vec2};
 use std::f32::consts::TAU;
 
-#[derive(Clone, Copy)]
-struct V3(f32, f32, f32);
-impl V3 {
-    fn rotate_x(self, a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        let Self(x, y, z) = self;
-        Self(x, y * c - z * s, y * s + z * c)
-    }
-    fn rotate_y(self, a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        let Self(x, y, z) = self;
-        Self(x * c + z * s, y, -x * s + z * c)
-    }
-    fn rotate_z(self, a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        let Self(x, y, z) = self;
-        Self(x * c - y * s, x * s + y * c, z)
-    }
-    fn dot(self, b: Self) -> f32 {
-        self.0 * b.0 + self.1 * b.1 + self.2 * b.2
-    }
-    fn normalize(self) -> Self {
-        let k = self.dot(self).sqrt().max(0.0001);
-        Self(self.0 / k, self.1 / k, self.2 / k)
-    }
+const TILT: f32 = 0.34;
+const FLATTEN: f32 = 0.335;
+const INNER: f32 = 1.48;
+const OUTER: f32 = 1.93;
+const TRACE: f32 = 2.16;
+const SPAN: f32 = 4.7;
+type Rgb = [f32; 3];
+
+fn mix(a: Rgb, b: Rgb, amount: f32) -> Rgb {
+    let k = amount.clamp(0., 1.);
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
 }
-#[derive(Clone, Copy)]
-struct Vertex {
-    pos: V3,
-    normal: V3,
-}
-#[derive(Clone, Copy)]
-enum Material {
-    Ceramic,
-    Chrome,
-    FineOrbit,
-}
-struct Face {
-    verts: [Vertex; 4],
-    depth: f32,
-    material: Material,
+fn glow(x: f32, width: f32) -> f32 {
+    (-(x / width).powi(2)).exp()
 }
 
-fn face(verts: [Vertex; 4], material: Material) -> Face {
-    Face {
-        depth: verts.iter().map(|v| v.pos.2).sum::<f32>() * 0.25,
-        verts,
-        material,
-    }
-}
-fn sphere(u: f32, v: f32) -> Vertex {
-    let (su, cu) = u.sin_cos();
-    let (sv, cv) = v.sin_cos();
-    let n = V3(cv * cu, sv, cv * su);
-    Vertex {
-        pos: V3(n.0 * 0.43, n.1 * 0.43, n.2 * 0.43),
-        normal: n,
-    }
-}
-fn ribbon(u: f32, v: f32, fine: bool) -> Vertex {
-    let (su, cu) = u.sin_cos();
-    let phase = v + u * 1.6;
-    let (sv, cv) = phase.sin_cos();
-    let (r, t) = if fine {
-        (0.91, 0.023)
-    } else {
-        (
-            0.74 + 0.052 * (u * 3.).sin(),
-            0.15 + 0.018 * (u * 3. + 0.7).cos(),
-        )
-    };
-    let radius = r + t * cv;
-    let n = V3(cu * cv, su * cv, sv).normalize();
-    let pos = V3(
-        radius * cu,
-        radius * su,
-        t * sv * (if fine { 1. } else { 0.70 }),
+// Screen coordinates in sphere radii. The circular cross-section gives the
+// front normal directly, without triangle seams near the silhouette.
+fn glass(p: Vec2, local: Vec2) -> Rgb {
+    let z = (1. - p.length_sq()).max(0.).sqrt();
+    let light = (-0.49 * p.x - 0.72 * p.y + 0.49 * z).clamp(0., 1.);
+    let mut c = mix([96., 16., 31.], [255., 82., 14.], light.sqrt());
+    c = mix(c, [255., 194., 103.], light.powi(3));
+    // The amber core directs light toward the lower, opposite edge.
+    let caustic = (0.32 * p.x + 0.86 * p.y + 0.22).max(0.);
+    c = mix(c, [255., 91., 16.], caustic * glow(z - 0.64, 0.42) * 1.7);
+    c = mix(c, [255., 207., 100.], caustic * glow(z - 0.47, 0.19));
+    // Occlusion and the reflected edge follow the projected curve of the ring.
+    let edge = local.y - FLATTEN * (INNER * INNER - local.x * local.x).sqrt();
+    c = mix(c, [77., 9., 24.], glow(edge - 0.20, 0.085) * 0.61);
+    c = mix(c, [255., 195., 111.], glow(edge + 0.07, 0.026) * 0.24 * z);
+    // A broad studio light, a second narrow reflection and a bright rim.
+    let x = p.x * 0.8 - p.y * 0.6;
+    let y = p.x * 0.6 + p.y * 0.8;
+    let band = y + 0.73 - 0.46 * x * x;
+    let highlight = glow(band, 0.104) * glow(x + 0.03, 0.41);
+    c = mix(
+        c,
+        [255., 252., 228.],
+        highlight * 1.12 + light.powi(26) * 0.32,
     );
-    let rotate = |p: V3| {
-        if fine {
-            p.rotate_x(1.11).rotate_y(-0.49).rotate_z(0.35)
-        } else {
-            p.rotate_x(0.50).rotate_y(0.87).rotate_z(-0.60)
-        }
-    };
-    Vertex {
-        pos: rotate(pos),
-        normal: rotate(n).normalize(),
-    }
+    c = mix(
+        c,
+        [255., 242., 199.],
+        glow(band - 0.19, 0.029) * glow(x + 0.18, 0.17) * 0.63,
+    );
+    c = mix(
+        c,
+        [255., 255., 246.],
+        glow(band - 0.193, 0.022) * glow(x + 0.38, 0.032),
+    );
+    c = mix(
+        c,
+        [255., 241., 202.],
+        glow(z - 0.33, 0.048) * glow(p.x - 0.91, 0.11) * 0.78,
+    );
+    c = mix(c, [255., 159., 93.], (1. - z).powi(4));
+    mix(c, [255., 235., 184.], glow(z, 0.17) * 0.87)
 }
-fn surfaces() -> Vec<Face> {
-    let mut faces = Vec::with_capacity(1500);
-    for a in 0..44 {
-        let u0 = TAU * a as f32 / 44.;
-        let u1 = TAU * (a + 1) as f32 / 44.;
-        for b in 0..22 {
-            let v0 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * b as f32 / 22.;
-            let v1 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (b + 1) as f32 / 22.;
-            faces.push(face(
-                [
-                    sphere(u0, v0),
-                    sphere(u1, v0),
-                    sphere(u1, v1),
-                    sphere(u0, v1),
-                ],
-                Material::Ceramic,
+
+// The ring is a shallow annulus. Its polished surface and its vertical edge
+// see different parts of the studio lighting and the adjacent amber glass.
+fn metal(u: f32, t: f32, front: bool) -> Rgb {
+    let x = u + 0.10 * (t - 0.5);
+    let diffuse = 0.34 + 0.24 * (x * 8. + t * 1.2).cos();
+    let mut c = mix([17., 21., 37.], [195., 203., 226.], diffuse);
+    if front {
+        c = mix(c, [255., 113., 38.], glow(x, 0.48) * (1.25 - 0.85 * t));
+        c = mix(c, [255., 231., 185.], glow(x + 0.12, 0.14) * (1. - t));
+    } else {
+        c = mix(c, [78., 38., 41.], glow(x - 0.31, 0.44));
+    }
+    let lights = glow(x + 0.74, 0.18) + glow(x - 0.65, 0.19) + 0.75 * glow(x + 0.93, 0.048);
+    c = mix(c, [255., 245., 231.], lights);
+    c = mix(
+        c,
+        [23., 26., 41.],
+        glow(x - 0.93, 0.032) * 0.80 + glow(t - 0.76, 0.032) * 0.63,
+    );
+    c = mix(c, [255., 174., 110.], glow(t - 0.85, 0.045) * 0.8);
+    let bevel = glow(t - 0.03, 0.065) + glow(t - 0.98, 0.055);
+    mix(c, [255., 245., 225.], bevel * (0.66 + lights))
+}
+
+fn sample(p: Vec2, rotation: egui::emath::Rot2) -> Color32 {
+    let local = rotation * p;
+    let front = local.y >= 0.;
+    let in_sphere = p.length_sq() <= 1.;
+    let opaque = |[r, g, b]: Rgb| Color32::from_rgb(r as u8, g as u8, b as u8);
+    if front || !in_sphere {
+        let radius = egui::vec2(local.x, local.y / FLATTEN).length();
+        if (INNER..=OUTER).contains(&radius) {
+            return opaque(metal(
+                local.x / radius,
+                (radius - INNER) / (OUTER - INNER),
+                front,
             ));
         }
-    }
-    for fine in [true, false] {
-        let seg = if fine { 72 } else { 64 };
-        let width = if fine { 6 } else { 14 };
-        for a in 0..seg {
-            let u0 = TAU * a as f32 / seg as f32;
-            let u1 = TAU * (a + 1) as f32 / seg as f32;
-            for b in 0..width {
-                let v0 = TAU * b as f32 / width as f32;
-                let v1 = TAU * (b + 1) as f32 / width as f32;
-                faces.push(face(
-                    [
-                        ribbon(u0, v0, fine),
-                        ribbon(u1, v0, fine),
-                        ribbon(u1, v1, fine),
-                        ribbon(u0, v1, fine),
-                    ],
-                    if fine {
-                        Material::FineOrbit
-                    } else {
-                        Material::Chrome
-                    },
+        let edge = if front { OUTER } else { INNER };
+        if local.x.abs() < edge {
+            let v = (edge * edge - local.x * local.x).sqrt() * FLATTEN;
+            let depth = (local.y - if front { v } else { -v }) / 0.062;
+            if (0.0..1.).contains(&depth) {
+                let x = local.x / edge;
+                let side = mix(
+                    [15., 17., 29.],
+                    [164., 168., 192.],
+                    0.22 + glow(x + 0.78, 0.085) + glow(x - 0.56, 0.18),
+                );
+                let bounce = mix(side, [240., 94., 39.], glow(x - 0.14, 0.34) * 0.6);
+                return opaque(mix(
+                    bounce,
+                    [255., 208., 160.],
+                    glow(depth - 0.88, 0.13) * 0.74,
                 ));
             }
         }
-    }
-    // Orthographic scene: paint back-to-front for overlap of orbital objects.
-    faces.sort_by(|a, b| a.depth.total_cmp(&b.depth));
-    faces
-}
-fn shade(n: V3, material: Material) -> Color32 {
-    let light = V3(-0.5, -0.75, 0.8).normalize();
-    let half = V3(light.0, light.1, light.2 + 1.).normalize();
-    let d = n.dot(light).max(0.);
-    let spec = n.dot(half).max(0.);
-    let val = match material {
-        Material::Ceramic => 94. + 130. * d + 29. * spec.powf(12.),
-        Material::Chrome => {
-            18. + 128. * d + 103. * spec.powf(10.) + 23. * (n.0 * 6. + n.1 * 2.).sin().abs()
+        // A fine outer orbit with constant screen thickness, even at grazing angles.
+        let slope = if radius > 0. {
+            local.y / (radius * FLATTEN)
+        } else {
+            0.
+        };
+        let distance = (radius - TRACE) / (1. + (1. / FLATTEN.powi(2) - 1.) * slope * slope).sqrt();
+        let coverage = (1. - distance.abs() / 0.019).max(0.);
+        if coverage > 0. {
+            return Color32::from_rgba_unmultiplied(255, 184, 121, (coverage * 216.) as u8);
         }
-        Material::FineOrbit => 30. + 96. * d + 86. * spec.powf(8.),
     }
-    .clamp(0., 255.) as u8;
-    Color32::from_gray(val)
+    if in_sphere {
+        return opaque(glass(p, local));
+    }
+    let fade = (1. - (p.y * 4. / SPAN).powi(4)).max(0.);
+    let halo = glow(p.length() - 1., 0.47) * fade;
+    Color32::from_rgba_unmultiplied(255, 102, 28, (halo * 49.) as u8)
 }
+
+fn orbit_image(height: usize) -> ColorImage {
+    let w = height * 2;
+    let mut image = ColorImage::filled([w, height], Color32::TRANSPARENT);
+    let rotation = egui::emath::Rot2::from_angle(TILT);
+    // Average subpixels at the actual display density so the fine orbit and
+    // rim stay smooth without depending on the backend's minification filter.
+    let n = if height <= 160 { 4 } else { 2 };
+    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+        let xy = egui::vec2((i % w) as f32, (i / w) as f32);
+        let mut sum = [0u32; 4];
+        for y in 0..n {
+            for x in 0..n {
+                let offset = egui::vec2(x as f32 + 0.5, y as f32 + 0.5) / n as f32;
+                let point = ((xy + offset) / w as f32 - egui::vec2(0.5, 0.25)) * SPAN;
+                let color = sample(point, rotation);
+                for (s, v) in sum.iter_mut().zip(color.to_array()) {
+                    *s += v as u32;
+                }
+            }
+        }
+        let [r, g, b, a] = sum.map(|v| ((v + n * n / 2) / (n * n)) as u8);
+        *pixel = Color32::from_rgba_premultiplied(r, g, b, a);
+    }
+    image
+}
+
+// Thin ribbons fade at both edges. Their geometry does not represent signal levels.
 fn mesh_for(rect: Rect) -> Mesh {
     let mut mesh = Mesh::default();
-    let center = rect.center();
-    let scale = (rect.width().min(rect.height()) * 0.50).max(0.);
-    for f in surfaces() {
-        let index = mesh.vertices.len() as u32;
-        for v in f.verts {
-            let pos = Pos2::new(center.x + scale * v.pos.0, center.y + scale * v.pos.1);
-            mesh.colored_vertex(pos, shade(v.normal, f.material));
+    for row in 0..21 {
+        let k = row as f32 / 20.;
+        for i in 0..=120 {
+            let u = i as f32 / 120.;
+            let a = u * TAU;
+            let envelope = (a * 0.5).sin().max(0.);
+            let y = (a * 2.15 + k * 3.4).sin() * 0.17
+                + (a * 3.7 - k * 2.3).sin() * 0.088
+                + (k - 0.5) * 0.32;
+            let center = egui::pos2(
+                rect.left() + u * rect.width(),
+                rect.center().y + rect.height() * y * envelope.sqrt(),
+            );
+            let alpha = (envelope * (90. - k * 54.)) as u8;
+            let color = Color32::from_rgba_unmultiplied(
+                255,
+                (131. + 60. * k) as u8,
+                (74. + 110. * k) as u8,
+                alpha,
+            );
+            let idx = mesh.vertices.len() as u32;
+            for offset in [-1., 0., 1.] {
+                mesh.colored_vertex(
+                    center + egui::vec2(0., offset),
+                    if offset == 0. {
+                        color
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                );
+            }
+            if i > 0 {
+                for j in [idx, idx + 1] {
+                    mesh.add_triangle(j - 3, j - 2, j);
+                    mesh.add_triangle(j - 2, j + 1, j);
+                }
+            }
         }
-        mesh.add_triangle(index, index + 1, index + 2);
-        mesh.add_triangle(index, index + 2, index + 3);
     }
     mesh
 }
+
+fn draw_glint(paint: &egui::Painter, rect: Rect, time: f32) {
+    let (sin, cos) = (time * 1.35).sin_cos();
+    let at = egui::emath::Rot2::from_angle(-TILT) * egui::vec2(cos, sin * FLATTEN) * TRACE;
+    if sin < 0. && at.length_sq() < 1. {
+        return;
+    }
+    let center = rect.center() + at * (rect.width() / SPAN);
+    for (r, alpha) in [(12., 12), (8., 27), (5., 56), (3.5, 160)] {
+        paint.circle_filled(
+            center,
+            r,
+            Color32::from_rgba_unmultiplied(255, 157, 86, alpha),
+        );
+    }
+    paint.circle_filled(center, 2., Color32::from_rgb(255, 249, 221));
+}
+
 pub(super) fn orbital(ui: &mut egui::Ui, active: bool, height: f32) {
     let desired = egui::vec2(ui.available_width(), height.max(84.));
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    // Soft halo; the object is decorative, not a measurement.
     let p = ui.painter().with_clip_rect(rect);
-    let r = rect.height().min(rect.width()) * 0.42;
-    for i in (0..9).rev() {
-        let frac = (i + 1) as f32 / 9.;
-        p.circle_filled(
-            rect.center(),
-            r * frac,
-            Color32::from_white_alpha(if active { 3 } else { 2 }),
-        );
-    }
-    // Cache mesh by exact rectangle so the idle display uses no repeated geometry work.
-    let id = ui.id().with("gv_orbital_mesh");
-    let mut mesh = ui.ctx().data_mut(|d| {
-        if let Some((saved, m)) = d.get_temp::<(Rect, Mesh)>(id) {
+    let id = ui.id().with("gv_contours");
+    let waves = ui.ctx().data_mut(|d| {
+        if let Some((saved, mesh)) = d.get_temp::<(Rect, std::sync::Arc<Mesh>)>(id) {
             if saved == rect {
-                return m;
+                return mesh;
             }
         }
-        let m = mesh_for(rect);
-        d.insert_temp(id, (rect, m.clone()));
-        m
+        let mesh = std::sync::Arc::new(mesh_for(rect));
+        d.insert_temp(id, (rect, mesh.clone()));
+        mesh
     });
+    p.add(Shape::Mesh(waves));
+    let height = rect.height().min(0.5 * rect.width());
+    let px = (rect.height() * ui.ctx().pixels_per_point())
+        .round()
+        .clamp(96., 360.) as usize;
+    let tex_id = egui::Id::new("gv_orbit");
+    let cached = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id))
+        .filter(|handle| handle.size()[1] == px);
+    let texture = cached.unwrap_or_else(|| {
+        let handle =
+            ui.ctx()
+                .load_texture("voice-orbit", orbit_image(px), egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+        handle
+    });
+    let art = Rect::from_center_size(rect.center(), egui::vec2(height * 2., height));
+    p.image(
+        texture.id(),
+        art,
+        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+        Color32::WHITE,
+    );
     if active {
-        let t = ui.ctx().input(|i| i.time) as f32;
-        // A slow breathing motion gated by real audio state. The motion is
-        // illustrative, not calculated from the audio waveform.
-        let angle = (t * 1.8).sin() * 0.13;
-        let scale = 1. + (t * 2.2).sin() * 0.035;
-        let (sn, cs) = angle.sin_cos();
-        let center = rect.center();
-        for v in &mut mesh.vertices {
-            let d = v.pos - center;
-            v.pos =
-                center + egui::vec2((d.x * cs - d.y * sn) * scale, (d.x * sn + d.y * cs) * scale);
-        }
+        draw_glint(&p, art, ui.ctx().input(|i| i.time) as f32);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
-    p.add(Shape::mesh(mesh));
-    response.on_hover_text("Декоративная визуализация темы; не спектр и не уровень громкости");
+    response.on_hover_text("Во время воспроизведения по орбите движется огонёк");
 }
 
 #[cfg(test)]
@@ -232,5 +290,21 @@ mod tests {
             assert!(v.pos.x.is_finite() && v.pos.y.is_finite() && r.contains(v.pos));
         }
         assert!(m.indices.iter().all(|i| (*i as usize) < m.vertices.len()));
+    }
+
+    #[test]
+    fn orbit_is_transparent_outside_and_occluded_at_the_back() {
+        let image = orbit_image(132);
+        let [w, h] = image.size;
+        assert_eq!(image[(0, 0)], Color32::TRANSPARENT);
+        assert_eq!(image[(w / 2, h / 2)].a(), 255);
+        let rotation = egui::emath::Rot2::from_angle(TILT);
+        for sign in [-1., 1.] {
+            let v = egui::vec2(0., sign * FLATTEN * 1.7);
+            let xy = rotation.inverse() * v;
+            let [r, g, b] = glass(xy, v);
+            let surface = Color32::from_rgb(r as u8, g as u8, b as u8);
+            assert_eq!(sample(xy, rotation) == surface, sign < 0.);
+        }
     }
 }
