@@ -60,29 +60,64 @@ pub fn split_dialogue(text: &str, name_line: bool) -> Option<(String, String)> {
         Some((String::new(), text))
     }
 }
-/// Preserve text and punctuation, splitting at sentence boundaries and
-/// at word boundaries for unusually long sentences. Short first chunks
-/// get to the audio output without waiting for a whole dialogue paragraph.
-pub fn speech_chunks(text: &str, limit: usize) -> Vec<String> {
+/// Keep complete sentences together. Only exceptionally long sentences
+/// are split, preferably at a natural clause boundary. Never strand one
+/// or two ordinary words at the end merely to meet the target length.
+pub fn speech_chunks(text: &str, target: usize) -> Vec<String> {
+    let target = target.clamp(20, 200);
+    let hard = (target * 3).min(600);
     let mut result = Vec::new();
-    let mut current = String::new();
+    let mut sentence = Vec::new();
+    let end_of_sentence = |word: &str| {
+        word.trim_end_matches(['"', '\'', '»', '”', '’', ')', ']'])
+            .ends_with(['.', '!', '?', '…'])
+    };
+    let flush = |words: &mut Vec<&str>, result: &mut Vec<String>| {
+        while !words.is_empty() {
+            let full = words.join(" ");
+            if full.chars().count() <= hard || words.len() == 1 {
+                result.push(full);
+                words.clear();
+                break;
+            }
+            // Prefer a clause punctuation mark; otherwise choose a balanced
+            // word boundary, leaving at least three words when possible.
+            let mut chars = 0;
+            let mut best = None;
+            let mut fallback = None;
+            for (i, word) in words.iter().enumerate() {
+                chars += word.chars().count() + usize::from(i != 0);
+                if chars > hard || i + 1 == words.len() {
+                    break;
+                }
+                let remaining = words.len() - i - 1;
+                if remaining < 3 && i > 0 {
+                    continue;
+                }
+                let score = chars.abs_diff(target * 2);
+                if fallback.is_none_or(|(_, old)| score < old) {
+                    fallback = Some((i + 1, score));
+                }
+                if chars >= target
+                    && word
+                        .trim_end_matches(['"', '»', '”', ')'])
+                        .ends_with([',', ';', ':', '—', '–'])
+                    && best.is_none_or(|(_, old)| score < old)
+                {
+                    best = Some((i + 1, score));
+                }
+            }
+            let n = best.or(fallback).map(|(i, _)| i).unwrap_or(1);
+            result.push(words.drain(..n).collect::<Vec<_>>().join(" "));
+        }
+    };
     for word in text.split_whitespace() {
-        let chars =
-            current.chars().count() + usize::from(!current.is_empty()) + word.chars().count();
-        if chars > limit && !current.is_empty() {
-            result.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-        if current.ends_with(['.', '!', '?', '…', ';']) && current.chars().count() >= 8 {
-            result.push(std::mem::take(&mut current));
+        sentence.push(word);
+        if end_of_sentence(word) {
+            flush(&mut sentence, &mut result);
         }
     }
-    if !current.is_empty() {
-        result.push(current)
-    }
+    flush(&mut sentence, &mut result);
     result
 }
 /// Treat small OCR variations as the same visible dialogue, but don't
@@ -201,6 +236,43 @@ mod tests {
         let c = speech_chunks(t, 80);
         assert_eq!(c.len(), 2);
         assert_eq!(c.join(" "), t);
+    }
+    #[test]
+    fn complete_sentence_not_split_at_eighty_characters() {
+        let first = "Сегодня мы наконец смогли завершить все запланированные поставки и подготовить оборудование к завтрашней тренировке.";
+        assert!(first.chars().count() > 80);
+        let text = format!("{first} Всё готово!");
+        assert_eq!(speech_chunks(&text, 80), vec![first, "Всё готово!"]);
+    }
+    #[test]
+    fn short_sentence_and_closing_quotes_stay_intact() {
+        assert_eq!(
+            speech_chunks("Да! «Отлично!» Пора идти.", 80),
+            vec!["Да!", "«Отлично!»", "Пора идти."]
+        );
+    }
+    #[test]
+    fn long_sentence_preserves_words_and_avoids_lonely_tail() {
+        let text = format!(
+            "{}последнее слово.",
+            "Продолжаем работу над проектом, ".repeat(20)
+        );
+        let parts = speech_chunks(&text, 80);
+        assert!(parts.len() > 1);
+        assert_eq!(parts.join(" "), text);
+        assert!(parts.iter().all(|p| p.chars().count() <= 240));
+        assert!(parts.last().unwrap().split_whitespace().count() >= 3);
+    }
+    #[test]
+    fn long_sentence_without_punctuation_preserves_text() {
+        let text = format!(
+            "{}завершено.",
+            "продолжаем выполнять поставленную задачу ".repeat(20)
+        );
+        let parts = speech_chunks(&text, 80);
+        assert_eq!(parts.join(" "), text);
+        assert!(parts.iter().all(|p| p.chars().count() <= 240));
+        assert!(parts.last().unwrap().split_whitespace().count() >= 3);
     }
     #[test]
     fn no_interface() {

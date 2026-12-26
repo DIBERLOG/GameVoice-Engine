@@ -102,7 +102,7 @@ impl Backend {
         match self {
             Self::Cuda { model, .. } => model
                 .file_name()
-                .map(|name| format!("qwen-1.7b-ru-seeded-v1:{}", name.to_string_lossy())),
+                .map(|name| format!("qwen-1.7b-ru-complete-v2:{}", name.to_string_lossy())),
             Self::Voicebox => None,
         }
     }
@@ -200,11 +200,13 @@ impl Worker {
         path: &Path,
         stop: &AtomicBool,
     ) -> Result<Value, String> {
-        let limited: String = text.chars().take(600).collect();
-        let request = json!({"op":"tts","text":limited,"voice":voice,"path":path});
+        if text.chars().count() > 600 {
+            return Err("Реплика превышает допустимую длину; текст не обрезан".into());
+        }
+        let request = json!({"op":"tts","text":text,"voice":voice,"path":path});
         writeln!(self.stdin, "{}", request).map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
-        let result = self.response(stop, Duration::from_secs(70))?;
+        let result = self.response(stop, Duration::from_secs(150))?;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         if !crate::cache::valid_wav(&data) {
             return Err("Некорректный WAV".into());
@@ -268,8 +270,10 @@ impl Tts {
             return Err("Остановлено".into());
         }
         let backend = self.backend.as_ref().map_err(Clone::clone)?;
-        let limited: String = text.chars().take(600).collect();
-        let key = format!("{voice}\0{limited}");
+        if text.chars().count() > 600 {
+            return Err("Реплика превышает допустимую длину; текст не обрезан".into());
+        }
+        let key = format!("{voice}\0{text}");
         if let Some(i) = self.cache.iter().position(|(k, _)| k == &key) {
             let item = self.cache.remove(i).unwrap();
             std::fs::write(path, &item.1).map_err(|e| e.to_string())?;
@@ -290,7 +294,7 @@ impl Tts {
             .worker
             .as_mut()
             .unwrap()
-            .synthesize(&limited, voice, path, stop)?;
+            .synthesize(text, voice, path, stop)?;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         if let Some(disk) = &self.disk {
             disk.put(&key, &data);
@@ -348,7 +352,7 @@ mod backend_tests {
     }
 
     #[test]
-    fn direct_config_pins_model_and_reuses_existing_cache_keys() {
+    fn direct_config_pins_model_and_reuses_current_cache_keys() {
         let root = tempdir().unwrap();
         fs::write(
             root.path().join("tts.local.json"),
@@ -363,12 +367,18 @@ mod backend_tests {
         );
         let cache = crate::cache::DiskCache::new(
             root.path().join(".gamevoice-cache"),
-            "qwen-1.7b-ru-seeded-v1:snapshot-abc".to_string(),
+            "qwen-1.7b-ru-complete-v2:snapshot-abc".to_string(),
         );
         let mut wav = [0; 44];
         wav[..4].copy_from_slice(b"RIFF");
         wav[4..8].copy_from_slice(&36u32.to_le_bytes());
         wav[8..12].copy_from_slice(b"WAVE");
+        let legacy = crate::cache::DiskCache::new(
+            root.path().join(".gamevoice-cache"),
+            "qwen-1.7b-ru-seeded-v1:snapshot-abc".to_string(),
+        );
+        legacy.put("Vivian\0legacy", &wav);
+        assert!(cache.get("Vivian\0legacy").is_none());
         cache.put("Vivian\0hello", &wav);
         let mut tts = Tts::with_backend(root.path(), Ok(backend));
         fs::write(root.path().join("tts.local.json"), "{").unwrap(); // current session remains pinned

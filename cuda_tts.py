@@ -79,15 +79,16 @@ class CudaTTS:
 
     def synthesize(self,text,voice,path):
         if self.closed.is_set(): raise RuntimeError("Остановлено")
+        if len(text)>600: raise RuntimeError("Реплика превышает допустимую длину; текст не обрезан")
         key=(voice,text)
         if key in self.cache:
             self.cache.move_to_end(key); Path(path).write_bytes(self.cache[key]); return
         self.start()
         self.status("Qwen3-TTS · генерация на GPU…")
         proc=self.proc
-        proc.stdin.write(json.dumps({"op":"tts","text":text[:600],"voice":voice,"path":str(Path(path).resolve())},ensure_ascii=True)+"\n")
+        proc.stdin.write(json.dumps({"op":"tts","text":text,"voice":voice,"path":str(Path(path).resolve())},ensure_ascii=True)+"\n")
         proc.stdin.flush()
-        result=self._response(65)
+        result=self._response(150)
         with wave.open(str(path),"rb") as wav:
             if not wav.getnframes(): raise RuntimeError("Qwen вернул пустой WAV")
         data=Path(path).read_bytes()

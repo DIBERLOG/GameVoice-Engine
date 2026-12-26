@@ -12,6 +12,33 @@ import time
 def emit(value):
     print(json.dumps(value,ensure_ascii=True),flush=True)
 
+def token_budget(text):
+    # Qwen generates codec frames, not text tokens. Leave ample room for
+    # Russian words, punctuation and natural pauses; EOS still ends early.
+    return max(128, min(2048, len(text) * 3 + 96))
+
+def capped_audio(sample_count, samples_per_frame, budget):
+    # Qwen's decoder returns one upsample block per generated codec frame.
+    # Near the limit we cannot safely claim that the last word completed.
+    return sample_count >= max(1, budget - 2) * samples_per_frame
+
+def complete_audio(model, text, voice, seed):
+    budget = token_budget(text)
+    samples_per_frame = model.model.speech_tokenizer.get_decode_upsample_rate()
+    for attempt in range(2):
+        seed()
+        waves, sr = model.generate_custom_voice(text=text, speaker=voice,
+            language="Russian", instruct="Speak naturally and clearly in Russian.",
+            max_new_tokens=budget)
+        if not len(waves[0]):
+            raise RuntimeError("Qwen returned empty audio")
+        if not capped_audio(len(waves[0]), samples_per_frame, budget):
+            return waves[0], sr
+        if budget >= 2048 or attempt == 1:
+            raise RuntimeError("Qwen reached the audio generation limit; incomplete clip discarded")
+        budget = min(2048, budget * 2)
+    raise RuntimeError("Qwen returned incomplete audio")
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--torch-site",required=True)
@@ -53,17 +80,12 @@ def main():
             t=time.monotonic()
             with contextlib.redirect_stdout(sys.stderr),torch.inference_mode():
                 # Reuse a repeatable sampling seed per preset to reduce variation.
-                torch.manual_seed(42 + sum(voice.encode('utf-8')))
-                # Bounded codec frame count. Longer lines need more frames.
-                limit=max(48,min(160,int(len(text)*1.15)+35)) if len(text)<=100 else max(60,min(320,len(text)*2+45))
-                audio,sr=model.generate_custom_voice(text=text,speaker=voice,
-                    language="Russian",instruct="Speak naturally and clearly in Russian.",
-                    max_new_tokens=limit)
+                audio,sr=complete_audio(model,text,voice,
+                    lambda: torch.manual_seed(42 + sum(voice.encode('utf-8'))))
                 torch.cuda.synchronize()
-                if not len(audio[0]): raise RuntimeError("Qwen returned empty audio")
-                sf.write(request["path"],audio[0],sr,subtype="PCM_16")
+                sf.write(request["path"],audio,sr,subtype="PCM_16")
             emit({"ok":True,"ms":round((time.monotonic()-t)*1000),
-                  "audio_seconds":len(audio[0])/sr,
+                  "audio_seconds":len(audio)/sr,
                   "peak_mib":torch.cuda.max_memory_reserved()//(1024**2)})
         except Exception as e:
             emit({"ok":False,"error":str(e)})
