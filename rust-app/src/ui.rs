@@ -45,7 +45,7 @@ impl Page {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct UiPrefs {
     light: bool,
@@ -56,6 +56,17 @@ pub(super) struct UiPrefs {
     exe_draft: String,
     #[serde(skip)]
     exe_source: String,
+}
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            light: true,
+            reduced_motion: false,
+            page: Page::Session,
+            exe_draft: String::new(),
+            exe_source: String::new(),
+        }
+    }
 }
 impl UiPrefs {
     pub(super) fn load(root: &Path) -> Self {
@@ -92,13 +103,13 @@ impl Ink {
         let c = |v: u32| C::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let [bg, rail, card, raised, line, text, dim, accent, tint, on] = if light {
             [
-                0xf3f5f4, 0xe9eeec, 0xffffff, 0xf2f5f3, 0xcdd6d1, 0x18251f, 0x52645b, 0x116c50,
-                0xdbeee4, 0xffffff,
+                0xf0f0f0, 0xf9f9f9, 0xffffff, 0xf2f2f2, 0xdfdfdf, 0x171717, 0x5d5d5d, 0x171717,
+                0xe9e9e9, 0xffffff,
             ]
         } else {
             [
-                0x151819, 0x1b201f, 0x202624, 0x29302d, 0x39423d, 0xf1f5f1, 0xa9b8af, 0x92e4bb,
-                0x2a4035, 0x113224,
+                0x151515, 0x1a1a1a, 0x232323, 0x2d2d2d, 0x3b3b3b, 0xf7f7f7, 0xbababa, 0xf4f4f4,
+                0x373737, 0x121212,
             ]
         };
         Self {
@@ -151,12 +162,12 @@ pub(super) fn apply_theme(ctx: &egui::Context, prefs: &UiPrefs) {
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::new(1.0_f32, p.line);
         w.fg_stroke = Stroke::new(1.0_f32, fg);
-        w.corner_radius = 7.into();
+        w.corner_radius = 13.into();
     }
     style.spacing.item_spacing = egui::vec2(8., 7.);
     style.spacing.button_padding = egui::vec2(11., 6.);
     style.spacing.interact_size.y = 29.;
-    style.animation_time = if prefs.reduced_motion { 0. } else { 0.12 };
+    style.animation_time = if prefs.reduced_motion { 0. } else { 0.16 };
     ctx.set_style_of(theme, style);
 }
 fn dim(ui: &mut egui::Ui, p: Ink, s: impl AsRef<str>) {
@@ -171,9 +182,15 @@ fn heading(ui: &mut egui::Ui, p: Ink, s: &str) {
 fn card(ui: &mut egui::Ui, p: Ink, f: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(p.card)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .inner_margin(16)
-        .corner_radius(14)
+        .stroke(Stroke::new(0.7_f32, p.line))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: C::from_black_alpha(13),
+        })
+        .inner_margin(15)
+        .corner_radius(19)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             f(ui);
@@ -222,12 +239,12 @@ fn titlebar(app: &mut App, ctx: &egui::Context, p: Ink) {
                     egui::Sense::click_and_drag(),
                 );
                 let center = egui::pos2(r.left() + 14., r.center().y);
-                ui.painter().circle_filled(center, 10., p.tint);
+                ui.painter().circle_filled(center, 10., p.accent);
                 for (i, h) in [3., 7., 5.].into_iter().enumerate() {
                     let x = center.x + (i as f32 - 1.) * 4.;
                     ui.painter().line_segment(
                         [egui::pos2(x, center.y - h), egui::pos2(x, center.y + h)],
-                        Stroke::new(2.0_f32, p.accent),
+                        Stroke::new(2.0_f32, p.on),
                     );
                 }
                 ui.painter().text(
@@ -341,6 +358,104 @@ fn nav_icon(ui: &egui::Ui, origin: egui::Pos2, page: Page, col: C) {
         }
     }
 }
+// Finite motion, only while the window has focus and motion is enabled.
+fn motion_allowed(ctx: &egui::Context) -> bool {
+    ctx.style().animation_time > 0.
+        && ctx.input(|i| {
+            i.viewport().focused.unwrap_or(false) && !i.viewport().minimized.unwrap_or(false)
+        })
+}
+fn ease_out(x: f32) -> f32 {
+    1. - (1. - x.clamp(0., 1.)).powi(3)
+}
+fn blend(a: C, b: C, t: f32) -> C {
+    let v = a.to_array();
+    let w = b.to_array();
+    let t = t.clamp(0., 1.);
+    let c = |i: usize| (v[i] as f32 + (w[i] as f32 - v[i] as f32) * t).round() as u8;
+    C::from_rgba_premultiplied(c(0), c(1), c(2), c(3))
+}
+fn transition(ctx: &egui::Context, page: Page) -> f32 {
+    let id = egui::Id::new("gv_page_transition");
+    let now = ctx.input(|i| i.time);
+    let allowed = motion_allowed(ctx);
+    let (previous, start) = ctx.data_mut(|data| {
+        let old = data.get_temp::<(Page, f64)>(id);
+        let state = match old {
+            Some((p, t)) if p == page => (p, t),
+            Some(_) if allowed => (page, now),
+            _ => (page, now - 1.),
+        };
+        data.insert_temp(id, state);
+        state
+    });
+    let _ = previous;
+    if !allowed {
+        ctx.data_mut(|d| d.insert_temp(id, (page, now - 1.)));
+        return 1.;
+    }
+    let raw = ((now - start) / 0.20).clamp(0., 1.) as f32;
+    if raw < 1. {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    ease_out(raw)
+}
+fn primary_button(ui: &mut egui::Ui, p: Ink, label: &str, enabled: bool) -> egui::Response {
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new("")
+            .frame(false)
+            .min_size(egui::vec2(160., 43.)),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && (resp.hovered() || resp.has_focus());
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let motion = motion_allowed(ui.ctx());
+    let hover = if motion {
+        ui.ctx()
+            .animate_bool_with_time_and_easing(resp.id.with("hover"), hovered, 0.12, ease_out)
+    } else {
+        u8::from(hovered) as f32
+    };
+    let press = if motion {
+        ui.ctx()
+            .animate_bool_with_time_and_easing(resp.id.with("press"), pressed, 0.09, ease_out)
+    } else {
+        u8::from(pressed) as f32
+    };
+    let fill = if enabled {
+        blend(
+            p.accent,
+            if p.on == C::WHITE {
+                C::from_gray(57)
+            } else {
+                C::from_gray(205)
+            },
+            hover * 0.68,
+        )
+    } else {
+        p.raised
+    };
+    let text = if enabled { p.on } else { p.dim };
+    let rect = resp.rect.shrink(press * 1.6);
+    ui.painter().rect_filled(rect, 22, fill);
+    ui.painter().text(
+        rect.center() + egui::vec2(0., press * 0.5),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.),
+        text,
+    );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            23,
+            Stroke::new(1.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp
+}
 fn nav_button(ui: &mut egui::Ui, which: Page, current: &mut Page, p: Ink, wide: bool) {
     let selected = *current == which;
     let resp = if wide {
@@ -348,25 +463,54 @@ fn nav_button(ui: &mut egui::Ui, which: Page, current: &mut Page, p: Ink, wide: 
         // are drawn together to keep navigation alignment independent of system glyphs.
         let w = ui.available_width();
         let resp = ui.add_sized(
-            [w, 35.],
+            [w, 37.],
             egui::Button::new("").selected(selected).frame(false),
         );
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, which.name())
         });
-        if selected || resp.hovered() || resp.has_focus() {
+        let hover = resp.hovered() || resp.has_focus();
+        let motion = motion_allowed(ui.ctx());
+        let hover_t = if motion {
+            ui.ctx().animate_bool_with_time_and_easing(
+                resp.id.with("nav-hover"),
+                hover,
+                0.14,
+                ease_out,
+            )
+        } else {
+            u8::from(hover) as f32
+        };
+        let select_t = if motion {
+            ui.ctx().animate_bool_with_time_and_easing(
+                resp.id.with("nav-selected"),
+                selected,
+                0.16,
+                ease_out,
+            )
+        } else {
+            u8::from(selected) as f32
+        };
+        if select_t > 0.001 {
+            // Keep the selected pill visible as it settles into its slot.
+            ui.painter().rect_filled(
+                resp.rect.shrink((1. - select_t) * 4.),
+                18,
+                p.accent.gamma_multiply(select_t),
+            );
+        } else if hover_t > 0.001 {
             ui.painter()
-                .rect_filled(resp.rect, 8, if selected { p.tint } else { p.raised });
+                .rect_filled(resp.rect, 18, blend(C::TRANSPARENT, p.raised, hover_t));
         }
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                resp.rect,
-                8,
-                Stroke::new(1.0_f32, p.accent),
+                resp.rect.shrink(2.0),
+                17,
+                Stroke::new(1.5_f32, if selected { p.on } else { p.accent }),
                 egui::StrokeKind::Inside,
             );
         }
-        let col = if selected { p.accent } else { p.text };
+        let col = if select_t > 0.56 { p.on } else { p.text };
         nav_icon(
             ui,
             egui::pos2(resp.rect.left() + 10., resp.rect.center().y - 9.),
@@ -385,13 +529,13 @@ fn nav_button(ui: &mut egui::Ui, which: Page, current: &mut Page, p: Ink, wide: 
         ui.add(
             egui::Button::new(
                 RichText::new(which.name())
-                    .color(if selected { p.accent } else { p.text })
+                    .color(if selected { p.on } else { p.text })
                     .size(13.),
             )
             .selected(selected)
-            .fill(if selected { p.tint } else { C::TRANSPARENT })
+            .fill(if selected { p.accent } else { C::TRANSPARENT })
             .stroke(Stroke::NONE)
-            .corner_radius(8),
+            .corner_radius(18),
         )
     };
     if resp.clicked() {
@@ -408,9 +552,10 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             .resizable(false)
             .frame(egui::Frame::new().fill(p.rail).inner_margin(12))
             .show(ctx, |ui| {
-                ui.add_space(14.);
-                eyebrow(ui, p, "РАБОЧАЯ ОБЛАСТЬ");
-                ui.add_space(4.);
+                ui.add_space(10.);
+                ui.label(RichText::new("Studio").size(30.).strong().color(p.text));
+                dim(ui, p, "GameVoice Engine");
+                ui.add_space(19.);
                 for (i, page) in Page::ALL.into_iter().enumerate() {
                     if i == 4 {
                         ui.add_space(12.);
@@ -449,6 +594,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     let page = app.ui_prefs.page;
+    let progress = transition(ctx, page);
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.bg).inner_margin(12))
         .show(ctx, |ui| {
@@ -456,10 +602,28 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                 .id_salt(("workspace", page as u8))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(4.);
-                    ui.label(RichText::new(page.name()).size(29.).strong().color(p.text));
-                    dim(ui, p, page.intro());
-                    ui.add_space(7.);
+                    ui.multiply_opacity(0.30 + 0.70 * progress);
+                    ui.add_space(2. + (1. - progress) * 8.);
+                    let compact = ui.available_width() < 610.;
+                    if page == Page::Session {
+                        eyebrow(ui, p, "GAMEVOICE   /   СТУДИЯ");
+                        ui.label(
+                            RichText::new("Студия озвучки")
+                                .size(if compact { 30. } else { 40. })
+                                .strong()
+                                .color(p.text),
+                        );
+                    } else {
+                        eyebrow(ui, p, "GAMEVOICE   /   РАБОЧЕЕ ПРОСТРАНСТВО");
+                        ui.label(
+                            RichText::new(page.name())
+                                .size(if compact { 30. } else { 38. })
+                                .strong()
+                                .color(p.text),
+                        );
+                        dim(ui, p, page.intro());
+                    }
+                    ui.add_space(5.);
                     match page {
                         Page::Session => session(ui, app, p),
                         Page::Games => games(ui, app, p),
@@ -470,6 +634,9 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 });
         });
+    if app.ui_prefs.page != page {
+        ctx.request_repaint();
+    }
 }
 fn waveform(ui: &mut egui::Ui, p: Ink, animate: bool) {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(86., 20.), egui::Sense::hover());
@@ -493,37 +660,64 @@ fn waveform(ui: &mut egui::Ui, p: Ink, animate: bool) {
     }
     resp.on_hover_text("Индикатор воспроизведения, не измеритель громкости");
 }
-fn session(ui: &mut egui::Ui, app: &mut App, p: Ink) {
+// Each column gets a bounded width before its content is measured. In particular a long
+// Windows device name or process title must wrap rather than push the artwork off screen.
+fn split_row(
+    ui: &mut egui::Ui,
+    portion: f32,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let width = (ui.available_width() - ui.spacing().item_spacing.x).max(0.);
+    let a = (width * portion).floor();
+    ui.horizontal_top(|ui| {
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(a, 0.), layout, |ui| {
+            ui.set_width(a);
+            left(ui);
+        });
+        let b = width - a;
+        ui.allocate_ui_with_layout(egui::vec2(b, 0.), layout, |ui| {
+            ui.set_width(b);
+            right(ui);
+        });
+    });
+}
+
+fn game_hero(ui: &mut egui::Ui, app: &mut App, p: Ink, paired: bool) {
     let running = app
         .game_list
         .iter()
         .any(|g| g.pid != 0 && g.exe.eq_ignore_ascii_case(&app.settings.exe));
     card(ui, p, |ui| {
+        if paired {
+            ui.set_min_height(222.);
+        }
         ui.horizontal_wrapped(|ui| {
-            eyebrow(ui, p, "ИГРОВОЙ ПРОФИЛЬ");
-            pill(
-                ui,
-                p,
-                if running {
-                    "Игра запущена"
-                } else {
-                    "Выбран в каталоге"
-                },
-                running,
-            );
+            eyebrow(ui, p, "01   /   ИГРА");
+            if running {
+                pill(ui, p, "Запущена", true);
+            }
         });
+        let title = if app.game.is_empty() {
+            "Выбери игру"
+        } else {
+            &app.game
+        };
         ui.label(
-            RichText::new(if app.game.is_empty() {
-                "Игра не выбрана"
-            } else {
-                &app.game
-            })
-            .size(32.)
-            .strong()
-            .color(p.text),
+            RichText::new(title)
+                .size(if ui.available_width() < 370. {
+                    25.
+                } else {
+                    30.
+                })
+                .strong()
+                .color(p.text),
         );
-        dim(ui, p, format!("Аудиовыход: {}", output(app)));
-        ui.add_space(5.);
+        if !app.settings.exe.is_empty() {
+            dim(ui, p, &app.settings.exe);
+        }
+        ui.add_space(3.);
         let stopping = app.busy && app.stop.load(Ordering::Acquire);
         let label = if stopping {
             "Остановка…"
@@ -532,47 +726,131 @@ fn session(ui: &mut egui::Ui, app: &mut App, p: Ink) {
         } else {
             "Начать озвучку"
         };
-        let button = egui::Button::new(RichText::new(label).strong().color(p.on))
-            .fill(p.accent)
-            .stroke(Stroke::NONE)
-            .min_size(egui::vec2(200., 44.));
-        if ui
-            .add_enabled(
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(
+                ui,
+                p,
+                label,
                 !stopping && (app.busy || !app.settings.exe.trim().is_empty()),
-                button,
             )
             .clicked()
-        {
-            if app.busy {
-                app.halt()
-            } else {
-                app.start()
+            {
+                if app.busy {
+                    app.halt()
+                } else {
+                    app.start()
+                }
             }
-        }
+            if ui
+                .add_enabled(!app.busy, egui::Button::new("Выбрать игру").frame(false))
+                .clicked()
+            {
+                app.ui_prefs.page = Page::Games;
+            }
+        });
+        ui.add_space(1.);
         ui.separator();
-        ui.label(RichText::new(&app.status).color(p.text).strong());
-        if !app.phase.is_empty() {
+        ui.label(RichText::new(&app.status).color(p.text).size(12.).strong());
+        if !app.phase.trim().is_empty() && app.phase != app.status {
             dim(ui, p, &app.phase);
         }
     });
+}
+
+fn sound_art(ui: &mut egui::Ui, app: &mut App, paired: bool) {
+    // The sculpture is decorative. It never presents estimated waveform amplitude or fake levels.
+    let onyx = C::from_gray(25);
+    egui::Frame::new()
+        .fill(onyx)
+        .stroke(Stroke::new(1.0_f32, C::from_gray(54)))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: C::from_black_alpha(20),
+        })
+        .inner_margin(15)
+        .corner_radius(19)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if paired {
+                ui.set_min_height(222.);
+            }
+            ui.label(
+                RichText::new("02   /   ЗВУК")
+                    .size(10.)
+                    .strong()
+                    .color(C::from_gray(203)),
+            );
+            let active = app.playback_active
+                && !app.ui_prefs.reduced_motion
+                && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
+            crate::ui_art::orbital(ui, active, if paired { 141. } else { 106. });
+            let playing = app.playback_active && !app.live_voice.trim().is_empty();
+            let voice = if playing {
+                &app.live_voice
+            } else {
+                &app.settings.voice
+            };
+            let name = voice.split('·').next().unwrap_or(voice).trim();
+            ui.label(
+                RichText::new(if name.is_empty() {
+                    "Не назначен"
+                } else {
+                    name
+                })
+                .size(23.)
+                .strong()
+                .color(C::WHITE),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(if playing {
+                        "Сейчас звучит"
+                    } else {
+                        "Голос по умолчанию"
+                    })
+                    .size(11.)
+                    .color(C::from_gray(201)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pick = egui::Button::new(
+                        RichText::new("Голоса").size(11.).strong().color(C::WHITE),
+                    )
+                    .corner_radius(13)
+                    .fill(C::from_gray(48))
+                    .stroke(Stroke::new(1.0_f32, C::from_gray(84)));
+                    if ui.add(pick).clicked() {
+                        app.ui_prefs.page = Page::Voices;
+                    }
+                });
+            });
+        });
+    ui.add_space(4.);
+}
+
+fn dialogue_panel(ui: &mut egui::Ui, app: &App, p: Ink, paired: bool) {
     card(ui, p, |ui| {
+        if paired {
+            ui.set_min_height(125.);
+        }
         ui.horizontal_wrapped(|ui| {
-            heading(ui, p, "Последний диалог");
+            eyebrow(ui, p, "03   /   СУБТИТРЫ");
             if app.playback_active {
-                pill(ui, p, "Воспроизведение", true);
-                let motion = !app.ui_prefs.reduced_motion
+                let active = !app.ui_prefs.reduced_motion
                     && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
-                waveform(ui, p, motion);
+                waveform(ui, p, active);
             }
         });
+        heading(ui, p, "Последняя реплика");
         if app.live_text.trim().is_empty() {
             dim(
                 ui,
                 p,
                 if app.busy {
-                    "Здесь появится распознанная реплика."
+                    "Ожидаем субтитры в окне игры."
                 } else {
-                    "Запусти озвучку и открой сцену с субтитрами."
+                    "Открой сцену с субтитрами и включи озвучку."
                 },
             );
         } else {
@@ -588,65 +866,188 @@ fn session(ui: &mut egui::Ui, app: &mut App, p: Ink) {
                     true,
                 );
                 if !app.live_voice.is_empty() {
-                    dim(ui, p, format!("Голос: {}", app.live_voice));
+                    dim(ui, p, &app.live_voice);
                 }
             });
-            ui.label(RichText::new(&app.live_text).size(17.).color(p.text));
+            ui.label(RichText::new(&app.live_text).size(16.).color(p.text));
         }
     });
+}
+
+fn metrics_panel(ui: &mut egui::Ui, app: &App, p: Ink, short: bool) {
     let metrics = [
         (
-            "ЦИКЛ OCR",
+            "Распознавание",
             if app.ocr_ms > 0. {
                 format!("{:.0} мс", app.ocr_ms)
             } else {
                 "—".into()
             },
-            "Захват и обработка",
+            "Последний измеренный цикл OCR.",
         ),
         (
-            "ДО ВЫВОДА",
+            "До вывода",
             if app.tts_ms > 0. {
                 format!("{:.2} с", app.tts_ms / 1000.)
             } else {
                 "—".into()
             },
-            "Передача первой части",
+            "Последнее измерение от обработки до аудиовыхода.",
         ),
-        ("ФРАГМЕНТЫ", app.spoken.to_string(), "Завершено за сеанс"),
         (
-            "КЭШ",
-            format!("{:.1} МБ", app.cache_bytes as f64 / 1048576.),
-            "Локальное хранилище",
+            "Фрагменты",
+            app.spoken.to_string(),
+            "Число завершённых фрагментов с начала сеанса.",
+        ),
+        (
+            "Кэш",
+            if app.cache_bytes > 0 && app.cache_bytes < 52_429 {
+                "<0,1 МБ".into()
+            } else {
+                format!("{:.1} МБ", app.cache_bytes as f64 / 1048576.)
+            },
+            "Объём сохранённых локальных реплик.",
         ),
     ];
-    ui.add_space(5.);
-    heading(ui, p, "Статистика сеанса");
-    if ui.available_width() >= 700. {
-        ui.columns(4, |cols| {
-            for ((label, value, detail), col) in metrics.iter().zip(cols) {
-                metric_tile(col, p, label, value, detail);
+    card(ui, p, |ui| {
+        eyebrow(ui, p, "04   /   ПОКАЗАТЕЛИ");
+        let cols = if short || ui.available_width() < 470. {
+            2
+        } else {
+            4
+        };
+        for (row, group) in metrics.chunks(cols).enumerate() {
+            if row > 0 {
+                ui.separator();
             }
-        });
-    } else {
-        for row in metrics.chunks(2) {
-            ui.columns(2, |cols| {
-                for ((label, value, detail), col) in row.iter().zip(cols) {
-                    metric_tile(col, p, label, value, detail);
+            ui.columns(cols, |cells| {
+                for (cell, (label, value, detail)) in cells.iter_mut().zip(group.iter()) {
+                    cell.spacing_mut().item_spacing.y = 1.;
+                    cell.label(
+                        RichText::new(value)
+                            .size(if short { 20. } else { 22. })
+                            .strong()
+                            .color(p.text),
+                    )
+                    .on_hover_text(*detail);
+                    cell.label(RichText::new(*label).size(11.).color(p.dim))
+                        .on_hover_text(*detail);
                 }
             });
         }
-    }
-}
-
-fn metric_tile(ui: &mut egui::Ui, p: Ink, label: &str, value: &str, detail: &str) {
-    card(ui, p, |ui| {
-        eyebrow(ui, p, label);
-        ui.label(RichText::new(value).size(27.).strong().color(p.text));
-        dim(ui, p, detail);
     });
 }
 
+fn cast_overview(ui: &mut egui::Ui, app: &mut App, p: Ink) {
+    card(ui, p, |ui| {
+        ui.set_min_height(102.);
+        ui.horizontal_wrapped(|ui| {
+            eyebrow(ui, p, "05   /   ПЕРСОНАЖИ");
+            pill(ui, p, &app.settings.voice_map.len().to_string(), true);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Все голоса").clicked() {
+                    app.ui_prefs.page = Page::Voices;
+                }
+            });
+        });
+        if app.settings.voice_map.is_empty() {
+            dim(ui, p, "Голос закрепится за персонажем при первой реплике.");
+        } else {
+            for (name, voice) in app.settings.voice_map.iter().take(2) {
+                ui.horizontal_wrapped(|ui| {
+                    let initial = name
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .collect::<String>();
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(29., 29.), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 14.5, p.raised);
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        egui::FontId::proportional(14.),
+                        p.text,
+                    );
+                    ui.label(RichText::new(name).color(p.text).strong());
+                    dim(ui, p, voice);
+                });
+            }
+        }
+    });
+}
+fn recent_overview(ui: &mut egui::Ui, app: &mut App, p: Ink) {
+    card(ui, p, |ui| {
+        ui.set_min_height(102.);
+        ui.horizontal_wrapped(|ui| {
+            eyebrow(ui, p, "06   /   СОБЫТИЯ");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Журнал").clicked() {
+                    app.ui_prefs.page = Page::History;
+                }
+            });
+        });
+        if app.logs.is_empty() {
+            dim(ui, p, "Здесь появятся последние события сеанса.");
+        } else {
+            for log in app.logs.iter().rev().take(2) {
+                let short = log.chars().take(85).collect::<String>();
+                let clipped = if short.len() < log.len() {
+                    format!("{short}…")
+                } else {
+                    short
+                };
+                ui.label(RichText::new(clipped).color(p.text).size(12.))
+                    .on_hover_text(log);
+            }
+        }
+    });
+}
+fn session(ui: &mut egui::Ui, app: &mut App, p: Ink) {
+    let width = ui.available_width();
+    if width >= 600. {
+        // Use sequential child UIs: start/stop and opening voices both modify app state.
+        let gap = ui.spacing().item_spacing.x;
+        let left = ((width - gap) * 0.59).floor();
+        let right = width - gap - left;
+        ui.horizontal_top(|ui| {
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(egui::vec2(left, 0.), layout, |ui| {
+                ui.set_width(left);
+                game_hero(ui, app, p, true);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(right, 0.), layout, |ui| {
+                ui.set_width(right);
+                sound_art(ui, app, true);
+            });
+        });
+        split_row(
+            ui,
+            0.59,
+            |ui| dialogue_panel(ui, app, p, true),
+            |ui| metrics_panel(ui, app, p, true),
+        );
+        ui.horizontal_top(|ui| {
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(egui::vec2(left, 0.), layout, |ui| {
+                ui.set_width(left);
+                cast_overview(ui, app, p);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(right, 0.), layout, |ui| {
+                ui.set_width(right);
+                recent_overview(ui, app, p);
+            });
+        });
+    } else {
+        game_hero(ui, app, p, false);
+        dialogue_panel(ui, app, p, false);
+        sound_art(ui, app, false);
+        metrics_panel(ui, app, p, false);
+        cast_overview(ui, app, p);
+        recent_overview(ui, app, p);
+    }
+}
 fn busy_hint(ui: &mut egui::Ui, app: &App, p: Ink) {
     if app.busy {
         dim(ui,p,"Чтобы изменить профиль или запустить проверку, сначала останови озвучку на странице «Сеанс».");
@@ -1057,20 +1458,20 @@ mod tests {
         let game = d.path().join("profiles.local.json");
         std::fs::write(&game, b"{}").unwrap();
         let mut p = UiPrefs::default();
-        assert!(!p.light && !p.reduced_motion);
-        p.light = true;
+        assert!(p.light && !p.reduced_motion);
+        p.light = false;
         p.page = Page::Diagnostics;
         p.exe_draft = "private.exe".into();
         p.save(d.path()).unwrap();
         p.reduced_motion = true;
         p.save(d.path()).unwrap();
         let q = UiPrefs::load(d.path());
-        assert!(q.light && q.reduced_motion);
+        assert!(!q.light && q.reduced_motion);
         assert_eq!(q.page, Page::Session);
         assert!(q.exe_draft.is_empty());
         assert_eq!(std::fs::read(game).unwrap(), b"{}");
         std::fs::write(d.path().join("ui.local.json"), b"broken").unwrap();
-        assert!(!UiPrefs::load(d.path()).light);
+        assert!(UiPrefs::load(d.path()).light);
     }
     #[test]
     fn status_card_renders_in_both_themes_without_window_or_audio() {
@@ -1120,5 +1521,46 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn eased_transitions_use_bounded_monotonic_progress() {
+        assert_eq!(ease_out(0.), 0.);
+        assert_eq!(ease_out(1.), 1.);
+        assert_eq!(ease_out(-1.), 0.);
+        assert!(ease_out(0.25) > 0.25 && ease_out(0.25) < ease_out(0.5));
+        assert_eq!(blend(C::BLACK, C::WHITE, 0.), C::BLACK);
+        assert_eq!(blend(C::BLACK, C::WHITE, 1.), C::WHITE);
+    }
+    #[test]
+    fn page_motion_finishes_and_respects_reduced_motion() {
+        let ctx = egui::Context::default();
+        let mut prefs = UiPrefs::default();
+        prefs.reduced_motion = false;
+        apply_theme(&ctx, &prefs);
+        let mut actual = Vec::new();
+        for (page, time) in [
+            (Page::Session, 0.),
+            (Page::Games, 0.1),
+            (Page::Games, 0.2),
+            (Page::Games, 0.31),
+        ] {
+            let mut raw = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .focused = Some(true);
+            let _ = ctx.run(raw, |ctx| actual.push(transition(ctx, page)));
+        }
+        assert_eq!(actual[0], 1.);
+        assert!(actual[1] < actual[2] && actual[2] < 1.);
+        assert_eq!(actual[3], 1.);
+        prefs.reduced_motion = true;
+        apply_theme(&ctx, &prefs);
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(transition(ctx, Page::Voices), 1.)
+        });
     }
 }

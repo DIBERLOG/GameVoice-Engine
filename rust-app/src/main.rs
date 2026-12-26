@@ -6,6 +6,7 @@ mod engine;
 mod platform;
 mod tts;
 mod ui;
+mod ui_art;
 #[cfg(test)]
 mod ui_snapshot;
 
@@ -713,7 +714,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GameVoice Engine · v0.4")
+            .with_title("GameVoice Engine · v0.4.1")
             .with_inner_size([1180., 810.])
             .with_min_inner_size([860., 600.])
             .with_decorations(false),
