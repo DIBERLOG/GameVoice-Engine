@@ -339,12 +339,17 @@ impl App {
                 let playback = audio::Playback::file(&output, &path)?;
                 let _ = tx.send(Event::Tts(format!("Воспроизвожу → {}", playback.device)));
                 let latency = t.elapsed().as_secs_f32() * 1000.0;
+                let _ = tx.send(Event::AudioStart(latency));
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while !playback.finished()
+                    && playback.error().is_none()
                     && !stop.load(Ordering::Acquire)
                     && Instant::now() < deadline
                 {
                     std::thread::sleep(Duration::from_millis(80));
+                }
+                if let Some(e) = playback.error() {
+                    return Err(e.to_string());
                 }
                 if playback.finished() {
                     let _ = tx.send(Event::Spoken(latency, "Тест голоса завершён".into()));
@@ -376,12 +381,16 @@ impl App {
                     let _ = tx.send(Event::Status(format!("Тестовый сигнал → {}", p.device)));
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while !p.finished()
+                        && p.error().is_none()
                         && !stop.load(Ordering::Acquire)
                         && Instant::now() < deadline
                     {
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    if p.finished() {
+                    if let Some(e) = p.error() {
+                        let _ = tx.send(Event::Log(format!("Ошибка вывода: {e}")));
+                        let _ = tx.send(Event::Tts(format!("Ошибка аудио: {e}")));
+                    } else if p.finished() {
                         let _ = tx.send(Event::Log(format!(
                             "Тестовый сигнал завершён: {}",
                             p.device
@@ -458,8 +467,8 @@ impl App {
                     self.live_text = t;
                     self.status = "Диалог распознан".into()
                 }
+                Event::AudioStart(ms) => self.tts_ms = ms,
                 Event::Spoken(ms, line) => {
-                    self.tts_ms = ms;
                     self.spoken += 1;
                     self.logs.push(format!("{} мс · {line}", ms.round() as u32))
                 }
@@ -822,7 +831,7 @@ impl App {
                 );
                 metric(
                     &mut cs[1],
-                    "ДО ЗВУКА",
+                    "ДО ВЫВОДА",
                     if self.tts_ms > 0. {
                         format!("{:0.1} с", self.tts_ms / 1000.)
                     } else {
@@ -947,13 +956,73 @@ fn cli(root: &Path) -> Result<bool, String> {
         );
         return Ok(true);
     }
+    if args.iter().any(|x| x == "--pipeline-smoke") {
+        // Quiet synthetic calibration signal; no game audio, model or system
+        // volume changes. Exercise two clips through one explicit endpoint.
+        let cfg = settings(&load(root));
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = tmp.path().join("quiet-probe.wav");
+        let samples = 4800u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(24000u32.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples * 2).to_le_bytes());
+        for i in 0..samples {
+            let fade = (i.min(samples - 1 - i) as f32 / 240.).min(1.);
+            let v =
+                (0.03 * 32767. * fade * (std::f32::consts::TAU * 520. * i as f32 / 24000.).sin())
+                    as i16;
+            wav.extend(v.to_le_bytes());
+        }
+        std::fs::write(&path, wav).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let audio = audio::AudioSession::connect(&cfg.output_device)?;
+        println!(
+            "SESSION {} opened {} ms",
+            audio.device,
+            t.elapsed().as_millis()
+        );
+        for clip in 1..=2 {
+            let t = Instant::now();
+            let play = audio.file(&path)?;
+            let submit = t.elapsed().as_millis();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !play.finished() && play.error().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(e) = play.error() {
+                return Err(e.into());
+            }
+            if !play.finished() {
+                return Err("Audio stream did not complete".into());
+            }
+            println!(
+                "CLIP {clip} submitted {submit} ms finished {} ms",
+                t.elapsed().as_millis()
+            );
+        }
+        println!("PIPELINE AUDIO COMPLETE");
+        return Ok(true);
+    }
     if args.iter().any(|x| x == "--audio-test") {
         let name = audio::preferred();
         let playback = audio::Playback::tone(&name)?;
         println!("OUTPUT {}", playback.device);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !playback.finished() && Instant::now() < deadline {
+        while !playback.finished() && playback.error().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(e) = playback.error() {
+            return Err(e.to_string());
         }
         if !playback.finished() {
             return Err("Audio stream did not complete".into());
