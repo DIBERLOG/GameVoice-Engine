@@ -4,6 +4,7 @@ mod cache;
 mod dialog;
 mod engine;
 mod platform;
+mod speaker;
 mod tts;
 mod ui;
 mod ui_art;
@@ -103,7 +104,7 @@ fn settings(v: &Value) -> Settings {
     let mta = exe.eq_ignore_ascii_case("Multi Turret Academy.exe");
     let mut voice_map: BTreeMap<String, String> =
         serde_json::from_value(v["voice_map"].clone()).unwrap_or_default();
-    if mta {
+    if mta && !v["voice_map"].is_object() {
         voice_map
             .entry("товарищ комиссар".into())
             .or_insert("Serena · женский".into());
@@ -326,7 +327,7 @@ impl App {
                 .to_string();
             self.settings.voice_map =
                 serde_json::from_value(old["voice_map"].clone()).unwrap_or_default();
-            if self.settings.name_line {
+            if self.settings.name_line && !old["voice_map"].is_object() {
                 self.settings
                     .voice_map
                     .entry("товарищ комиссар".into())
@@ -714,7 +715,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GameVoice Engine · v0.4.2")
+            .with_title("GameVoice Engine · v0.4.3")
             .with_inner_size([1180., 810.])
             .with_min_inner_size([860., 600.])
             .with_decorations(false),
@@ -739,6 +740,17 @@ mod profile_tests {
             name_line: false,
             output_device: "Fixture audio".into(),
         }
+    }
+    #[test]
+    fn explicit_reset_of_default_character_survives_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let init = json!({"exe":"Multi Turret Academy.exe","output_device":"Fixture"});
+        let mut cfg = settings(&init);
+        assert!(cfg.voice_map.contains_key("товарищ комиссар"));
+        cfg.voice_map.remove("товарищ комиссар");
+        save(temp.path(), "Fixture", &cfg).unwrap();
+        let restored = settings(&read_profile(temp.path()).unwrap());
+        assert!(!restored.voice_map.contains_key("товарищ комиссар"));
     }
     #[test]
     fn malformed_profile_not_overwritten() {

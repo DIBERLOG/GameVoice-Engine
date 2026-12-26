@@ -2,6 +2,7 @@ use crate::{
     audio::AudioSession,
     dialog::{self, Gate},
     platform::{self, Frame, Ocr},
+    speaker,
     tts::{voice_id, Tts},
 };
 use std::{
@@ -82,6 +83,7 @@ fn decision(scene: &Scene, id: u64, key: &str) -> Decision {
 fn resolve_voice(
     map: &mut BTreeMap<String, String>,
     name: &str,
+    dialogue: &str,
     fallback: &str,
     previous: &str,
 ) -> (String, bool) {
@@ -94,9 +96,11 @@ fn resolve_voice(
             return (voice.clone(), false);
         }
     }
+    let hint = speaker::infer(&name, dialogue);
     let count = |label: &str| map.values().filter(|v| v.as_str() == label).count();
     let chosen = crate::tts::VOICES
         .iter()
+        .filter(|(label, _)| speaker::matches_voice(label, hint.gender()))
         .min_by_key(|(label, _)| (count(label), *label == previous))
         .unwrap()
         .0
@@ -516,10 +520,20 @@ pub fn start(root: PathBuf, settings: Settings, tx: mpsc::Sender<Event>, stop: A
                     };
                     if let Some((name, text)) = accepted {
                         let key = dialog::normalize(&format!("{name}: {text}"));
-                        let (voice, assigned) =
-                            resolve_voice(&mut voice_map, &name, &settings.voice, &previous_voice);
+                        let (voice, assigned) = resolve_voice(
+                            &mut voice_map,
+                            &name,
+                            &text,
+                            &settings.voice,
+                            &previous_voice,
+                        );
                         previous_voice = voice.clone();
                         if assigned {
+                            let hint = speaker::infer(&name, &text);
+                            let _ = tx.send(Event::Log(format!(
+                                "Автоподбор: {name} → {voice} ({})",
+                                hint.explanation()
+                            )));
                             let _ =
                                 tx.send(Event::Assigned(dialog::normalize(&name), voice.clone()));
                         }
@@ -580,23 +594,59 @@ mod tests {
         let mut map = BTreeMap::new();
         let fallback = crate::tts::VOICES[0].0;
         map.insert("комиссар".into(), fallback.into());
-        let (a, added) = resolve_voice(&mut map, " Комиссар ", fallback, "");
+        let (a, added) = resolve_voice(&mut map, " Комиссар ", "", fallback, "");
         assert!(!added);
-        let (b, added) = resolve_voice(&mut map, "Механик", fallback, &a);
+        let (b, added) = resolve_voice(&mut map, "Механик", "", fallback, &a);
         assert!(added);
         assert_ne!(a, b);
         assert_eq!(
-            resolve_voice(&mut map, "  МЕХАНИК ", fallback, &a),
+            resolve_voice(&mut map, "  МЕХАНИК ", "", fallback, &a),
             (b.clone(), false)
         );
         // A restart loads the persisted map; never reassign known speakers.
         let mut restored: BTreeMap<String, String> =
             serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
-        assert_eq!(resolve_voice(&mut restored, "Комиссар", fallback, &b).0, a);
         assert_eq!(
-            resolve_voice(&mut restored, "", fallback, &b),
+            resolve_voice(&mut restored, "Комиссар", "", fallback, &b).0,
+            a
+        );
+        assert_eq!(
+            resolve_voice(&mut restored, "", "", fallback, &b),
             (fallback.into(), false)
         );
+    }
+    #[test]
+    fn gender_aware_assignments_are_stable_and_manual_overrides_win() {
+        use speaker::{matches_voice, Gender};
+        let mut map = BTreeMap::new();
+        let fallback = crate::tts::VOICES[0].0;
+        let (male, _) = resolve_voice(&mut map, "Иван", "", fallback, "");
+        assert!(matches_voice(&male, Gender::Male));
+        let (female, _) = resolve_voice(&mut map, "Анна", "", fallback, &male);
+        assert!(matches_voice(&female, Gender::Female));
+        let (unknown, _) = resolve_voice(&mut map, "Tiger II", "Привет!", fallback, &female);
+        assert!(matches_voice(&unknown, Gender::Female));
+        assert_ne!(unknown, female);
+        let (context, _) = resolve_voice(&mut map, "Саша", "Я был готов.", fallback, &unknown);
+        assert!(matches_voice(&context, Gender::Male));
+        assert_eq!(
+            resolve_voice(&mut map, "Саша", "Я была готова.", fallback, &male),
+            (context, false)
+        );
+        map.insert("иван".into(), fallback.into());
+        assert_eq!(
+            resolve_voice(&mut map, "Иван", "Я готов.", fallback, ""),
+            (fallback.into(), false)
+        );
+    }
+    #[test]
+    fn exhausting_female_voices_does_not_assign_a_male_voice() {
+        let mut map = BTreeMap::new();
+        let fallback = crate::tts::VOICES[0].0;
+        for i in 0..10 {
+            let (voice, _) = resolve_voice(&mut map, &format!("Персонаж {i}"), "", fallback, "");
+            assert!(speaker::matches_voice(&voice, speaker::Gender::Female));
+        }
     }
     #[test]
     fn waits_for_game_not_drops() {

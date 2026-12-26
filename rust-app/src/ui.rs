@@ -1253,7 +1253,7 @@ fn voices(ui: &mut egui::Ui, app: &mut App, p: Ink) {
     });
     card(ui, p, |ui| {
         heading(ui, p, "Голоса персонажей");
-        dim(ui,p,"Имя из субтитров связывается с одним голосом в этой игре. Назначение можно изменить вручную.");
+        dim(ui,p,"Автоподбор по имени и речи; если неясно — женский голос. Закреплённое назначение сохраняется до ручного изменения.");
         ui.add_enabled_ui(!app.busy, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut app.speaker)
@@ -1275,11 +1275,21 @@ fn voices(ui: &mut egui::Ui, app: &mut App, p: Ink) {
         });
         if !app.settings.voice_map.is_empty() {
             ui.separator();
+            let mut reset = None;
             for (name, voice) in &app.settings.voice_map {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).color(p.text).strong());
                     dim(ui, p, voice);
+                    if ui.add_enabled(!app.busy, egui::Button::new("Авто"))
+                        .on_hover_text("Сбросить закрепление: при следующей реплике выбрать голос заново")
+                        .clicked() {
+                        reset = Some(name.clone());
+                    }
                 });
+            }
+            if let Some(name) = reset {
+                app.settings.voice_map.remove(&name);
+                app.persist();
             }
         } else {
             dim(ui, p, "Закреплённых голосов пока нет.");
